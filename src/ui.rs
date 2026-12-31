@@ -2,14 +2,17 @@
 //! stage's controls below it.
 
 use crate::chain::{
-    self, Band, COMPRESSOR, DEESSER, EQ, FILTER, GATE, LIMITER, NODE, NOISE, Param, Settings, Unit,
+    self, Band, COMPRESSOR, DEESSER, EQ, FILTER, GATE, LIMITER, NODE, NOISE, Param, Preset,
+    Settings, Unit,
 };
 use crate::pw::{self, Graph, Meter};
+use crate::theme::{self, medium, pal};
+use crate::{autostart, plugins};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Child;
@@ -17,27 +20,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(0x1B, 0x20, 0x28);
-const PANEL: Color32 = Color32::from_rgb(0x23, 0x29, 0x34);
-const RAISED: Color32 = Color32::from_rgb(0x2E, 0x36, 0x43);
-const LINE: Color32 = Color32::from_rgb(0x3D, 0x47, 0x57);
-const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEC, 0xF2);
-const MUTED: Color32 = Color32::from_rgb(0xA3, 0xAE, 0xBD);
-const WARN: Color32 = Color32::from_rgb(0xF2, 0xB1, 0x3C);
-const METER_OK: Color32 = Color32::from_rgb(0x4F, 0xC7, 0x8B);
-const METER_HOT: Color32 = Color32::from_rgb(0xF2, 0xB1, 0x3C);
-const METER_CLIP: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x5E);
-
-/// One cap colour per stage, like the coloured knobs on a console strip.
-const CAPS: [Color32; 7] = [
-    Color32::from_rgb(0xA8, 0x96, 0xFF),
-    Color32::from_rgb(0x5A, 0xA9, 0xFF),
-    Color32::from_rgb(0x38, 0xC6, 0xB4),
-    Color32::from_rgb(0xF2, 0xB1, 0x3C),
-    Color32::from_rgb(0xFF, 0x8F, 0xB1),
-    Color32::from_rgb(0x7F, 0xD4, 0x6B),
-    Color32::from_rgb(0xFF, 0x6B, 0x5E),
-];
 const SHORT: [&str; 7] = [
     "Noise",
     "Filter",
@@ -64,81 +46,34 @@ const HISTORY_SECONDS: u32 = 10;
 const METER_DECAY_DB: f32 = 1.5;
 const SILENCE_STEPS: u32 = 60;
 const TEST_SECONDS: f32 = 10.0;
-const EQ_RANGE: f32 = 12.0;
-const FONT_MEDIUM: &str = "medium";
+const EQ_RANGE: f32 = chain::EQ_GAIN;
+const SIZE: Vec2 = vec2(1000.0, 700.0);
+const MIN_SIZE: Vec2 = vec2(900.0, 660.0);
+const METER_RETRY: Duration = Duration::from_secs(1);
 
-fn medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(FONT_MEDIUM.into()))
-}
-
-fn load_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let medium = FontFamily::Name(FONT_MEDIUM.into());
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    for (name, bytes, family) in [
-        (
-            "fira",
-            &include_bytes!("../assets/fonts/FiraSans-Regular.ttf")[..],
-            FontFamily::Proportional,
-        ),
-        (
-            FONT_MEDIUM,
-            &include_bytes!("../assets/fonts/FiraSans-Medium.ttf")[..],
-            medium.clone(),
-        ),
-    ] {
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, name.into());
-    }
-    fonts.families.entry(medium).or_default().extend(fallback);
-    ctx.set_fonts(fonts);
-}
-
-fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.global_style_mut(|style| {
-        let v = &mut style.visuals;
-        v.panel_fill = BG;
-        v.window_fill = PANEL;
-        v.extreme_bg_color = RAISED;
-        v.override_text_color = Some(TEXT);
-        v.selection.bg_fill = LINE;
-        v.selection.stroke = Stroke::new(1.0, TEXT);
-        v.window_stroke = Stroke::new(1.0, LINE);
-        for w in [&mut v.widgets.inactive, &mut v.widgets.noninteractive] {
-            w.bg_fill = RAISED;
-            w.weak_bg_fill = RAISED;
-            w.bg_stroke = Stroke::NONE;
-        }
-        v.widgets.hovered.weak_bg_fill = LINE;
-        v.widgets.hovered.bg_fill = LINE;
-        v.widgets.active.weak_bg_fill = LINE;
-        v.widgets.active.bg_fill = LINE;
-        style.spacing.button_padding = vec2(10.0, 5.0);
-        style.spacing.item_spacing = vec2(8.0, 8.0);
-        for (text, size) in [
-            (egui::TextStyle::Body, 14.0),
-            (egui::TextStyle::Button, 14.0),
-            (egui::TextStyle::Small, 12.0),
-        ] {
-            style.text_styles.insert(text, FontId::proportional(size));
-        }
-    });
-}
+/// What to install when a stage's plugin is missing.
+const PACKAGES: [&str; 7] = [
+    "RNNoise (noise-suppression-for-voice)",
+    LSP,
+    LSP,
+    LSP,
+    "the Calf plugins",
+    LSP,
+    LSP,
+];
+const LSP: &str = "the LSP plugins in LV2 format";
 
 pub fn run() -> eframe::Result {
+    let zoom = Settings::load().zoom;
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/cardioid.png"))
+        .expect("bundled icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cardioid")
             .with_app_id("cardioid")
-            .with_inner_size([1000.0, 700.0])
-            .with_min_inner_size([900.0, 660.0]),
+            .with_icon(icon)
+            .with_inner_size(SIZE * zoom)
+            .with_min_inner_size(MIN_SIZE * zoom),
         ..Default::default()
     };
     eframe::run_native(
@@ -157,12 +92,7 @@ fn engine(rx: Receiver<Settings>, mut applied: Settings) {
                 while let Ok(next) = rx.try_recv() {
                     latest = next;
                 }
-                let old = applied.ports();
-                let changes: BTreeMap<String, f32> = latest
-                    .ports()
-                    .into_iter()
-                    .filter(|(k, v)| old.get(k) != Some(v))
-                    .collect();
+                let changes = latest.changed_ports(&applied.ports());
                 if !changes.is_empty() {
                     pw::set_ports(&changes);
                 }
@@ -178,6 +108,8 @@ fn engine(rx: Receiver<Settings>, mut applied: Settings) {
                     if let Err(e) = applied.save() {
                         eprintln!("save settings: {e}");
                     }
+                    // Keeps the tray's checkmarks right.
+                    let _ = pw::tell_service("saved");
                     dirty = false;
                 }
             }
@@ -372,15 +304,27 @@ struct App {
     levels: Levels,
     test: TestRecorder,
     mic_ready: bool,
-    /// (settings before a restore, the restored settings)
+    /// (settings before a preset, settings with the preset)
     undo: Option<(Settings, Settings)>,
+    builtin: Vec<(String, Preset)>,
+    saved: Vec<(String, Preset)>,
+    new_preset: String,
+    installed: [bool; 7],
+    autostart: bool,
+    meter_retry: Instant,
+    /// Changes the service made: "muted true", "bypass false".
+    changes: Receiver<String>,
+    /// A failed action, shown in the status line until the next click.
+    problem: Option<String>,
 }
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        load_fonts(ctx);
-        style(ctx);
         let settings = Settings::load();
+        theme::load_fonts(ctx);
+        theme::apply(ctx, settings.light);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(settings.zoom);
         let (tx, rx) = mpsc::channel();
         let applied = settings.clone();
         std::thread::spawn(move || engine(rx, applied));
@@ -389,16 +333,23 @@ impl App {
         let shared = graph.clone();
         std::thread::spawn(move || {
             loop {
-                *shared.lock().expect("graph lock") = Some(pw::graph());
+                *shared.lock().expect("graph lock") = Some(pw::graph_with_error());
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
 
-        // The service writes a line here when asked to show an open window.
         let raise = ctx.clone();
+        let (changes_tx, changes) = mpsc::channel();
         std::thread::spawn(move || {
-            for _ in std::io::stdin().lock().lines() {
-                raise.send_viewport_cmd(egui::ViewportCommand::Focus);
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                match line.as_str() {
+                    "show" => {
+                        raise.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        raise.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    "close" => raise.send_viewport_cmd(egui::ViewportCommand::Close),
+                    _ => drop(changes_tx.send(line)),
+                }
                 raise.request_repaint();
             }
         });
@@ -421,6 +372,14 @@ impl App {
             },
             mic_ready: false,
             undo: None,
+            builtin: chain::builtin_presets(),
+            saved: chain::saved_presets(&chain::presets_dir()),
+            new_preset: String::new(),
+            installed: plugins::detect().stages,
+            autostart: autostart::enabled(),
+            meter_retry: Instant::now(),
+            changes,
+            problem: None,
         }
     }
 
@@ -428,9 +387,14 @@ impl App {
         if self.metered_device != self.settings.device {
             self.input = None;
             self.metered_device = self.settings.device.clone();
+            self.meter_retry = Instant::now();
         }
-        restart_if_dead(&mut self.input, &self.metered_device);
-        restart_if_dead(&mut self.output, NODE);
+        // Not on every frame: while PipeWire is down each try fails at once.
+        if Instant::now() >= self.meter_retry {
+            self.meter_retry = Instant::now() + METER_RETRY;
+            restart_if_dead(&mut self.input, &self.metered_device);
+            restart_if_dead(&mut self.output, NODE);
+        }
         let (input, output) = (&self.input, &self.output);
         self.levels.advance(Instant::now(), || {
             let peak = |meter: &Option<Meter>| meter.as_ref().map_or(0.0, Meter::take);
@@ -438,87 +402,268 @@ impl App {
         });
     }
 
+    fn take_changes(&mut self) {
+        while let Ok(change) = self.changes.try_recv() {
+            match change.as_str() {
+                "muted true" => self.settings.muted = true,
+                "muted false" => self.settings.muted = false,
+                "bypass true" => self.settings.bypass = true,
+                "bypass false" => self.settings.bypass = false,
+                _ => {}
+            }
+        }
+    }
+
     fn header(&mut self, ui: &mut Ui) {
         let graph = self.graph.lock().expect("graph lock").clone();
         let mics = graph.as_ref().map(|g| g.mics.clone()).unwrap_or_default();
         let current = mics.iter().find(|(name, _)| *name == self.settings.device);
-        let shown = current.map_or("Choose a microphone", |(_, label)| label.as_str());
+        let shown = match current {
+            Some((_, label)) => label.as_str(),
+            None if graph.is_none() => "Looking for microphones",
+            None if self.settings.device.is_empty() => "Choose a microphone",
+            None => "Not connected",
+        };
         row(ui, |ui| {
-            ui.label(RichText::new("Microphone").color(MUTED));
+            let label = ui.label(RichText::new("Microphone").color(pal().muted));
             egui::ComboBox::from_id_salt("mic")
                 .width(280.0)
+                .truncate()
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for (name, label) in &mics {
                         ui.selectable_value(&mut self.settings.device, name.clone(), label);
                     }
-                });
+                    if mics.is_empty() {
+                        ui.label(RichText::new("No microphone found").color(pal().muted));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
             ui.add_space(12.0);
-            ui.label(RichText::new("Input gain").color(MUTED));
-            ui.add(
-                egui::Slider::new(&mut self.settings.input_gain, -20.0..=20.0)
-                    .suffix(" dB")
-                    .fixed_decimals(1),
-            );
+            let label = ui.label(RichText::new("Input gain").color(pal().muted));
+            let range = -chain::INPUT_GAIN..=chain::INPUT_GAIN;
+            let gain = ui
+                .add(
+                    egui::Slider::new(&mut self.settings.input_gain, range)
+                        .suffix(" dB")
+                        .fixed_decimals(1),
+                )
+                .labelled_by(label.id);
+            if gain.double_clicked() {
+                self.settings.input_gain = 0.0;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match self.undo.take() {
-                    Some((before, restored)) if restored == self.settings => {
-                        if ui.button("Undo restore").clicked() {
-                            self.settings = before;
-                        } else {
-                            self.undo = Some((before, restored));
-                        }
-                    }
-                    _ => {
-                        if ui.button("Restore preset").clicked() {
-                            let before = self.settings.clone();
-                            self.settings = Settings {
-                                device: before.device.clone(),
-                                ..Default::default()
-                            };
-                            self.undo = Some((before, self.settings.clone()));
-                        }
-                    }
-                }
-                let bypass = self.settings.bypass;
-                let (fill, text) = if bypass { (WARN, BG) } else { (RAISED, TEXT) };
-                let button = egui::Button::new(RichText::new("Bypass all").color(text)).fill(fill);
-                if ui.add(button).clicked() {
-                    self.settings.bypass = !bypass;
-                }
+                self.settings_menu(ui);
+                switch(ui, "Bypass all", pal().warn, &mut self.settings.bypass);
+                switch(ui, "Mute", pal().meter_clip, &mut self.settings.muted);
             });
         });
 
         let running = graph.as_ref().is_none_or(|g| g.capture_id.is_some());
         let connected = graph.is_none() || current.is_some();
         self.mic_ready = running && connected;
-        let (message, color) = if !running {
-            (
-                "The filters aren't running. Check that lsp-plugins-lv2, calf and noise-suppression-for-voice are installed.",
-                WARN,
-            )
+        let missing: Vec<&str> = (0..7)
+            .filter(|i| !self.installed[*i])
+            .map(|i| SHORT[i])
+            .collect();
+        let warn = pal().warn;
+        let (message, color): (String, Color32) = if let Some(problem) = &self.problem {
+            (problem.clone(), warn)
+        } else if !running {
+            match graph.and_then(|g| g.error) {
+                Some(error) => (format!("The filters can't start: {error}"), warn),
+                None => ("The filters aren't running yet.".into(), warn),
+            }
+        } else if self.settings.device.is_empty() {
+            ("Choose your microphone to start.".into(), warn)
         } else if !connected {
             (
-                "This microphone isn't connected. Cardioid stays silent until it's back.",
-                WARN,
+                "This microphone isn't connected. Cardioid stays silent until it's back.".into(),
+                warn,
             )
+        } else if self.settings.muted {
+            ("Muted. Apps hear silence.".into(), warn)
         } else if self.levels.mic_is_silent() {
             (
-                "This microphone is sending pure silence. Check its mute switch and gain.",
-                WARN,
+                "This microphone is sending pure silence. Check its mute switch and gain.".into(),
+                warn,
             )
         } else if self.settings.bypass {
             (
-                "All filters are bypassed. Apps hear your raw microphone.",
-                WARN,
+                "All filters are bypassed. Apps hear your raw microphone.".into(),
+                warn,
+            )
+        } else if !missing.is_empty() {
+            (
+                format!(
+                    "Not installed: {}. Select a stage for details.",
+                    missing.join(", ")
+                ),
+                warn,
             )
         } else {
             (
-                "Pick Cardioid as the input in OBS, Discord or any other app.",
-                MUTED,
+                "Pick Cardioid as the input in OBS, Discord or any other app.".into(),
+                pal().muted,
             )
         };
-        ui.label(RichText::new(message).color(color));
+        row(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.preset_controls(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(message).color(color)).truncate());
+                });
+            });
+        });
+    }
+
+    /// Laid out right to left.
+    fn preset_controls(&mut self, ui: &mut Ui) {
+        let sound = self.settings.preset();
+        let all = || self.builtin.iter().chain(&self.saved);
+        let current = all()
+            .find(|(_, preset)| *preset == sound)
+            .map(|(name, _)| name.clone());
+        let is_saved = self.saved.iter().any(|(n, _)| Some(n) == current.as_ref());
+
+        match &current {
+            None => self.save_menu(ui, &sound),
+            Some(name) if is_saved => {
+                let delete = ui
+                    .button("Delete")
+                    .on_hover_text("Deletes the saved preset. The sound stays as it is.");
+                if delete.clicked() {
+                    let file = chain::presets_dir().join(format!("{name}.json"));
+                    self.problem = std::fs::remove_file(file)
+                        .err()
+                        .map(|e| format!("Couldn't delete the preset: {e}"));
+                    self.saved = chain::saved_presets(&chain::presets_dir());
+                }
+            }
+            Some(_) => {}
+        }
+        if let Some((before, after)) = self.undo.take()
+            && after == self.settings
+        {
+            if ui.button("Undo").clicked() {
+                self.settings = before;
+            } else {
+                self.undo = Some((before, after));
+            }
+        }
+
+        let mut chosen = None;
+        let combo = egui::ComboBox::from_id_salt("preset")
+            .width(150.0)
+            .truncate()
+            .selected_text(current.as_deref().unwrap_or("Custom"))
+            .show_ui(ui, |ui| {
+                for (i, (name, preset)) in self.builtin.iter().chain(&self.saved).enumerate() {
+                    if i == self.builtin.len() {
+                        ui.separator();
+                    }
+                    let selected = current.as_ref() == Some(name);
+                    if ui.selectable_label(selected, name).clicked() && !selected {
+                        chosen = Some(preset.clone());
+                    }
+                }
+            });
+        let label = ui.label(RichText::new("Preset").color(pal().muted));
+        combo.response.labelled_by(label.id);
+        if let Some(preset) = chosen {
+            let before = self.settings.clone();
+            self.settings.apply(&preset);
+            self.undo = Some((before, self.settings.clone()));
+        }
+    }
+
+    fn save_menu(&mut self, ui: &mut Ui, sound: &Preset) {
+        let button = ui.button("Save as");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(230.0);
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_preset)
+                        .hint_text("Preset name")
+                        .desired_width(f32::INFINITY),
+                );
+                if button.clicked() {
+                    edit.request_focus();
+                }
+                let name = self.new_preset.trim().to_string();
+                let valid = chain::valid_preset_name(&name);
+                if !name.is_empty() && !valid {
+                    let hint = "This name is taken or can't be used as a file name.";
+                    ui.label(RichText::new(hint).color(pal().warn));
+                }
+                let exists = self.saved.iter().any(|(n, _)| *n == name);
+                let action = if exists { "Replace" } else { "Save" };
+                let clicked = ui.add_enabled(valid, egui::Button::new(action)).clicked();
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if clicked || (entered && valid) {
+                    let dir = chain::presets_dir();
+                    self.problem = chain::save_preset(&dir, &name, sound)
+                        .err()
+                        .map(|e| format!("Couldn't save the preset: {e}"));
+                    self.saved = chain::saved_presets(&dir);
+                    self.new_preset.clear();
+                    ui.close();
+                }
+            });
+    }
+
+    fn settings_menu(&mut self, ui: &mut Ui) {
+        let button = ui.button("Settings");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(270.0);
+                let cap = pal().caps[GATE];
+                row(ui, |ui| {
+                    ui.label(RichText::new("Theme").color(pal().muted));
+                    let themes = [("Dark", false), ("Light", true)];
+                    if segmented(ui, cap, &themes, &mut self.settings.light) {
+                        theme::apply(ui.ctx(), self.settings.light);
+                    }
+                });
+                row(ui, |ui| {
+                    ui.label(RichText::new("Size").color(pal().muted));
+                    let sizes = [("90%", 0.9), ("100%", 1.0), ("125%", 1.25), ("150%", 1.5)];
+                    if segmented(ui, cap, &sizes, &mut self.settings.zoom) {
+                        // These commands still run at the old zoom.
+                        let scale = self.settings.zoom / ui.ctx().zoom_factor();
+                        for command in [
+                            egui::ViewportCommand::MinInnerSize(MIN_SIZE * scale),
+                            egui::ViewportCommand::InnerSize(SIZE * scale),
+                        ] {
+                            ui.ctx().send_viewport_cmd(command);
+                        }
+                        ui.ctx().set_zoom_factor(self.settings.zoom);
+                    }
+                });
+                let mut login = self.autostart;
+                if ui.checkbox(&mut login, "Start at login").changed() {
+                    self.problem = autostart::set(login)
+                        .err()
+                        .map(|e| format!("Couldn't change the login entry: {e}"));
+                    self.autostart = autostart::enabled();
+                }
+                ui.separator();
+                row(ui, |ui| {
+                    let version = concat!("Cardioid ", env!("CARGO_PKG_VERSION"));
+                    ui.label(RichText::new(version).color(pal().muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let quit = ui
+                            .add(egui::Button::new("Quit").fill(pal().raised))
+                            .on_hover_text("Stops the filters. Apps lose the Cardioid input.");
+                        if quit.clicked() && pw::tell_service("quit").is_err() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            });
     }
 
     fn strip(&mut self, ui: &mut Ui) {
@@ -546,7 +691,7 @@ impl App {
             let x = start - GAP + gap as f32 * (width + GAP);
             let db = input_db + (output_db - input_db) * gap as f32 / 7.0;
             let signal = ((db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0);
-            let wire = LINE.lerp_to_gamma(CAPS[gap.max(1) - 1], signal);
+            let wire = pal().line.lerp_to_gamma(pal().caps[gap.max(1) - 1], signal);
             painter.line_segment([pos2(x, y), pos2(x + GAP, y)], Stroke::new(2.0, wire));
         }
 
@@ -558,7 +703,7 @@ impl App {
     }
 
     fn stage_tile(&mut self, ui: &mut Ui, tile: Rect, i: usize) {
-        let cap = CAPS[i];
+        let cap = pal().caps[i];
         let id = ui.scope_id().with(("stage", i));
         let response = ui.interact(tile, id, Sense::click());
         if response.clicked() {
@@ -569,23 +714,24 @@ impl App {
             Vec2::splat(24.0),
         );
         let toggle = ui.interact(power, id.with("power"), Sense::click());
-        if toggle.clicked() {
+        let installed = self.installed[i];
+        if toggle.clicked() && installed {
             self.settings.on[i] = !self.settings.on[i];
         }
-        let live = self.settings.on[i] && !self.settings.bypass;
+        let live = installed && self.settings.on[i] && !self.settings.bypass;
         let selected = self.selected == i;
 
         let painter = ui.painter();
         let fill = if selected {
-            RAISED
+            pal().raised
         } else if response.hovered() {
-            Color32::from_rgb(0x29, 0x30, 0x3C)
+            pal().hover
         } else {
-            PANEL
+            pal().panel
         };
         let radius = CornerRadius::same(8);
         painter.rect_filled(tile, radius, fill);
-        let border = if selected { cap } else { LINE };
+        let border = if selected { cap } else { pal().line };
         painter.rect_stroke(
             tile,
             radius,
@@ -596,10 +742,10 @@ impl App {
         painter.rect_filled(
             cap_rect,
             CornerRadius::same(2),
-            if live { cap } else { LINE },
+            if live { cap } else { pal().line },
         );
 
-        let text = if live { TEXT } else { MUTED };
+        let text = if live { pal().text } else { pal().muted };
         painter.text(
             tile.min + vec2(12.0, 40.0),
             Align2::LEFT_TOP,
@@ -607,25 +753,40 @@ impl App {
             medium(14.5),
             text,
         );
-        let summary = if live { self.summary(i) } else { "Off".into() };
+        let summary = if !installed {
+            "Not installed".into()
+        } else if live {
+            self.summary(i)
+        } else {
+            "Off".into()
+        };
         painter.text(
             tile.min + vec2(12.0, 62.0),
             Align2::LEFT_TOP,
             summary,
             FontId::proportional(13.5),
-            MUTED,
+            pal().muted,
         );
 
         let center = power.center();
         let ring = if toggle.hovered() {
-            TEXT
+            pal().text
         } else if live {
             cap
         } else {
-            MUTED
+            pal().muted
         };
-        power_icon(painter, center, ring);
-        toggle.clone().on_hover_text(if self.settings.on[i] {
+        if installed {
+            power_icon(painter, center, ring);
+        }
+        let on = self.settings.on[i];
+        toggle.widget_info(|| {
+            let label = format!("{} on", chain::STAGES[i]);
+            egui::WidgetInfo::selected(egui::Role::CheckBox, installed, on, label)
+        });
+        toggle.clone().on_hover_text(if !installed {
+            "Not installed"
+        } else if on {
             "Turn off"
         } else {
             "Turn on"
@@ -634,7 +795,7 @@ impl App {
             ui.painter().rect_stroke(
                 tile.expand(2.0),
                 radius,
-                Stroke::new(1.5, TEXT),
+                Stroke::new(1.5, pal().text),
                 StrokeKind::Outside,
             );
         }
@@ -661,7 +822,15 @@ impl App {
     fn controls(&mut self, ui: &mut Ui) {
         let stage = self.selected;
         ui.label(RichText::new(chain::STAGES[stage]).font(medium(20.0)));
-        ui.label(RichText::new(BLURBS[stage]).color(MUTED));
+        ui.label(RichText::new(BLURBS[stage]).color(pal().muted));
+        if !self.installed[stage] {
+            let hint = format!(
+                "This stage is skipped because its plugin isn't installed. Install {}, then quit and reopen Cardioid.",
+                PACKAGES[stage]
+            );
+            ui.label(RichText::new(hint).color(pal().warn));
+            return;
+        }
         ui.add_space(6.0);
         if stage == EQ {
             self.eq_controls(ui);
@@ -679,7 +848,7 @@ impl App {
                     let usable = matters(&self.settings, p.key);
                     let spec = Spec::of(p);
                     let changed = ui.add_enabled_ui(usable, |ui| {
-                        knob(ui, CAPS[stage], p.label, spec, &mut value)
+                        knob(ui, pal().caps[stage], p.label, spec, &mut value)
                     });
                     if changed.inner {
                         self.settings.values.insert(p.key.into(), value);
@@ -693,9 +862,9 @@ impl App {
         {
             ui.add_space(4.0);
             row(ui, |ui| {
-                ui.label(RichText::new(p.label).color(MUTED));
+                ui.label(RichText::new(p.label).color(pal().muted));
                 let mut current = self.settings.get(p.key);
-                if segmented(ui, CAPS[stage], p.choices, &mut current) {
+                if segmented(ui, pal().caps[stage], p.choices, &mut current) {
                     self.settings.values.insert(p.key.into(), current);
                 }
             });
@@ -703,15 +872,15 @@ impl App {
     }
 
     fn eq_controls(&mut self, ui: &mut Ui) {
-        let cap = CAPS[EQ];
+        let cap = pal().caps[EQ];
         row(ui, |ui| {
-            ui.label(RichText::new("Band").color(MUTED));
+            ui.label(RichText::new("Band").color(pal().muted));
             let bands: Vec<(String, usize)> = (0..8).map(|i| ((i + 1).to_string(), i)).collect();
             segmented(ui, cap, &bands, &mut self.band);
         });
         let band = &mut self.settings.eq[self.band];
         row(ui, |ui| {
-            ui.label(RichText::new("Shape").color(MUTED));
+            ui.label(RichText::new("Shape").color(pal().muted));
             segmented(ui, cap, chain::BAND_KINDS, &mut band.kind);
         });
         let preset = chain::PRESET_EQ[self.band];
@@ -727,7 +896,7 @@ impl App {
                 ui,
                 cap,
                 "Frequency",
-                spec(Unit::Hz, 20.0, 20000.0, preset.freq),
+                spec(Unit::Hz, chain::EQ_FREQ.0, chain::EQ_FREQ.1, preset.freq),
                 &mut band.freq,
             );
             knob(
@@ -741,7 +910,7 @@ impl App {
                 ui,
                 cap,
                 "Width (Q)",
-                spec(Unit::Plain, 0.2, 10.0, preset.q),
+                spec(Unit::Plain, chain::EQ_Q.0, chain::EQ_Q.1, preset.q),
                 &mut band.q,
             );
         });
@@ -750,10 +919,11 @@ impl App {
     fn display(&mut self, ui: &mut Ui, rect: Rect) {
         ui.allocate_rect(rect, Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(8), PANEL);
-        let cap = CAPS[self.selected];
+        painter.rect_filled(rect, CornerRadius::same(8), pal().panel);
+        let cap = pal().caps[self.selected];
         let s = &self.settings;
         let plot = Rect::from_min_max(rect.min + vec2(44.0, 16.0), rect.max - vec2(16.0, 30.0));
+        let level = self.levels.input + s.input_gain;
         match self.selected {
             FILTER => {
                 let (cutoff, slope) = (s.get("hp.freq"), s.get("hp.slope"));
@@ -770,7 +940,9 @@ impl App {
             }
             GATE => {
                 let (t, r) = (s.get("gate.threshold"), s.get("gate.reduction"));
-                transfer(&painter, plot, cap, |x| chain::gate_out(x, t, r));
+                transfer(&painter, plot, cap, Some(level), |x| {
+                    chain::gate_out(x, t, r)
+                });
             }
             COMPRESSOR => {
                 let (t, r, k, m) = (
@@ -779,14 +951,14 @@ impl App {
                     s.get("comp.knee"),
                     s.get("comp.makeup"),
                 );
-                transfer(&painter, plot, cap, |x| {
+                transfer(&painter, plot, cap, Some(level), |x| {
                     chain::compressor_out(x, t, r, k, m)
                 });
             }
             LIMITER => {
                 let t = s.get("lim.threshold");
                 let lift = if s.get("lim.boost") > 0.5 { -t } else { 0.0 };
-                transfer(&painter, plot, cap, |x| x.min(t) + lift);
+                transfer(&painter, plot, cap, None, |x| x.min(t) + lift);
             }
             NOISE | DEESSER => history(&painter, plot, cap, &self.levels.history),
             _ => {}
@@ -813,27 +985,27 @@ impl App {
                 && let Some(p) = hit.interact_pointer_pos()
             {
                 let band = &mut self.settings.eq[i];
-                band.freq = x_freq(plot, p.x).clamp(20.0, 20000.0);
+                band.freq = x_freq(plot, p.x).clamp(chain::EQ_FREQ.0, chain::EQ_FREQ.1);
                 band.gain = y_db(plot, EQ_RANGE, p.y).clamp(-EQ_RANGE, EQ_RANGE);
             }
             if hit.hovered() {
                 let scroll = ui.input(|input| input.smooth_scroll_delta.y);
                 let band = &mut self.settings.eq[i];
-                band.q = (band.q * (1.0 + scroll * 0.004)).clamp(0.2, 10.0);
+                band.q = (band.q * (1.0 + scroll * 0.004)).clamp(chain::EQ_Q.0, chain::EQ_Q.1);
             }
             let chosen = self.band == i;
             let painter = ui.painter();
             painter.circle_filled(
                 center,
                 if chosen { 8.0 } else { 6.0 },
-                if chosen { CAPS[EQ] } else { PANEL },
+                if chosen { pal().caps[EQ] } else { pal().panel },
             );
             painter.circle_stroke(
                 center,
                 if chosen { 8.0 } else { 6.0 },
-                Stroke::new(1.6, CAPS[EQ]),
+                Stroke::new(1.6, pal().caps[EQ]),
             );
-            let number = if chosen { BG } else { TEXT };
+            let number = if chosen { pal().bg } else { pal().text };
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -883,7 +1055,7 @@ impl App {
         };
         row(ui, |ui| {
             if recording {
-                if icon_button(ui, Icon::Stop, METER_CLIP, "Stop recording").clicked() {
+                if icon_button(ui, Icon::Stop, pal().meter_clip, "Stop recording").clicked() {
                     action = Some(Action::StopRecording);
                 }
             } else {
@@ -893,8 +1065,9 @@ impl App {
                     "Record a test"
                 };
                 let ready = self.mic_ready;
-                let button =
-                    ui.add_enabled_ui(ready, |ui| icon_button(ui, Icon::Record, METER_CLIP, label));
+                let button = ui.add_enabled_ui(ready, |ui| {
+                    icon_button(ui, Icon::Record, pal().meter_clip, label)
+                });
                 if button.inner.clicked() {
                     action = Some(Action::Record);
                 }
@@ -906,7 +1079,7 @@ impl App {
                 ] {
                     let active = playing == Some(take);
                     let icon = if active { Icon::Stop } else { Icon::Play };
-                    if icon_button(ui, icon, CAPS[GATE], label).clicked() {
+                    if icon_button(ui, icon, pal().caps[GATE], label).clicked() {
                         action = Some(if active {
                             Action::StopPlayback
                         } else {
@@ -933,7 +1106,7 @@ impl App {
             painter.text(text_at, anchor, message, FontId::proportional(13.5), color);
             if let Some(t) = progress {
                 let track = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 5.0), rect.max);
-                painter.rect_filled(track, CornerRadius::same(2), RAISED);
+                painter.rect_filled(track, CornerRadius::same(2), pal().raised);
                 let done = Rect::from_min_size(
                     track.min,
                     vec2(track.width() * t.clamp(0.0, 1.0), track.height()),
@@ -941,7 +1114,11 @@ impl App {
                 painter.rect_filled(
                     done,
                     CornerRadius::same(2),
-                    if recording { METER_CLIP } else { CAPS[GATE] },
+                    if recording {
+                        pal().meter_clip
+                    } else {
+                        pal().caps[GATE]
+                    },
                 );
             }
         });
@@ -964,7 +1141,7 @@ impl App {
                 let left = (TEST_SECONDS - elapsed).ceil();
                 (
                     format!("Talk normally. {left:.0} s left"),
-                    TEXT,
+                    pal().text,
                     Some(elapsed / TEST_SECONDS),
                 )
             }
@@ -973,20 +1150,20 @@ impl App {
                 let elapsed = started.elapsed().as_secs_f32();
                 (
                     "Playing on your default output".into(),
-                    TEXT,
+                    pal().text,
                     Some(elapsed / length),
                 )
             }
             TestState::Idle => match (self.test.error, self.test.length) {
-                (Some(error), _) => (error.into(), WARN, None),
+                (Some(error), _) => (error.into(), pal().warn, None),
                 (None, Some(_)) => (
                     "Same words, before and after the filters.".into(),
-                    MUTED,
+                    pal().muted,
                     None,
                 ),
                 (None, None) => (
                     "Records 10 seconds of your mic, before and after the filters.".into(),
-                    MUTED,
+                    pal().muted,
                     None,
                 ),
             },
@@ -996,14 +1173,22 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.take_changes();
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.problem = None;
+        }
         self.update_meters();
         egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
-                left: 18,
-                right: 18,
-                top: 14,
-                bottom: 10,
-            }))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal().bg)
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 14,
+                        bottom: 10,
+                    }),
+            )
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.header(ui);
@@ -1011,21 +1196,29 @@ impl eframe::App for App {
                 self.strip(ui);
             });
         egui::Panel::bottom("test")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin {
-                left: 18,
-                right: 18,
-                top: 10,
-                bottom: 10,
-            }))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal().panel)
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 10,
+                        bottom: 10,
+                    }),
+            )
             .show_separator_line(false)
             .show(ui, |ui| self.test_bar(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
-                left: 18,
-                right: 18,
-                top: 8,
-                bottom: 14,
-            }))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal().bg)
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 8,
+                        bottom: 14,
+                    }),
+            )
             .show(ui, |ui| {
                 let area = ui.available_rect_before_wrap();
                 let split = area.min.x + 432.0;
@@ -1042,6 +1235,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.take_changes();
         if let Err(e) = self.settings.save() {
             eprintln!("save settings: {e}");
         }
@@ -1103,20 +1297,70 @@ fn format_value(unit: Unit, v: f32) -> String {
         Unit::Hz if v >= 1000.0 => format!("{:.2} kHz", v / 1000.0),
         Unit::Hz => format!("{v:.0} Hz"),
         Unit::Ratio => format!("{v:.1}:1"),
-        Unit::Plain => format!("{v:.1}"),
+        Unit::Plain => format!("{v:.2}"),
         Unit::Percent => format!("{v:.0} %"),
         Unit::Choice => String::new(),
     }
 }
 
+/// Reads what `format_value` prints, and looser input like "4.8k" or "1,5".
+fn parse_value(unit: Unit, text: &str) -> Option<f32> {
+    let text = text.trim().to_lowercase().replace(',', ".");
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && !"+-.".contains(c))
+        .unwrap_or(text.len());
+    let number: f32 = text[..end].parse().ok()?;
+    let suffix = text[end..].trim();
+    let thousands = match unit {
+        Unit::Hz => suffix.starts_with('k'),
+        Unit::Ms => suffix == "s",
+        _ => false,
+    };
+    Some(if thousands { number * 1000.0 } else { number })
+}
+
+/// The number under a knob. Click it to type an exact value.
+fn value_field(ui: &mut Ui, rect: Rect, label: &str, spec: Spec, value: &mut f32) {
+    let current = *value;
+    let speed = if spec.log() {
+        current * 0.01
+    } else {
+        (spec.max - spec.min) / 300.0
+    };
+    // A child that allocates nothing: the knob already owns this space.
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    child.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    child.spacing_mut().button_padding = vec2(4.0, 1.0);
+    child.spacing_mut().interact_size.y = rect.height();
+    let field = egui::DragValue::new(value)
+        .speed(speed)
+        .range(spec.min..=spec.max)
+        .update_while_editing(false)
+        .custom_formatter(|v, _| format_value(spec.unit, v as f32))
+        .custom_parser(|text| {
+            // Leaving the field untouched must not round the value.
+            if text == format_value(spec.unit, current) {
+                return Some(current as f64);
+            }
+            parse_value(spec.unit, text).map(f64::from)
+        });
+    let hint = format!("{label}. Click to type a value.");
+    child.put(rect, field).on_hover_text(hint);
+}
+
 /// Drag up or down, scroll, or use the arrow keys. Shift is fine control,
-/// double-click restores the preset. Returns true when the value changed.
+/// double-click restores the default. Returns true when the value changed.
 fn knob(ui: &mut Ui, cap: Color32, label: &str, spec: Spec, value: &mut f32) -> bool {
     use std::f32::consts::PI;
     const START: f32 = 0.75 * PI;
     const SWEEP: f32 = 1.5 * PI;
 
-    let (rect, response) = ui.allocate_exact_size(vec2(100.0, 106.0), Sense::click_and_drag());
+    const VALUE_H: f32 = 22.0;
+
+    let (rect, _) = ui.allocate_exact_size(vec2(100.0, 108.0), Sense::hover());
+    let dial = rect.with_max_y(rect.max.y - VALUE_H);
+    let id = ui.scope_id().with(("knob", label));
+    let response = ui.interact(dial, id, Sense::click_and_drag());
     let before = *value;
     let mut t = spec.position(*value);
     let fine = ui.input(|i| i.modifiers.shift);
@@ -1158,9 +1402,9 @@ fn knob(ui: &mut Ui, cap: Color32, label: &str, spec: Spec, value: &mut f32) -> 
         Align2::CENTER_TOP,
         label,
         FontId::proportional(13.0),
-        MUTED,
+        pal().muted,
     );
-    let center = rect.center() + vec2(0.0, 1.0);
+    let center = rect.center();
     let radius = 26.0;
     let arc = |from: f32, to: f32| -> Vec<Pos2> {
         (0..=40)
@@ -1171,34 +1415,50 @@ fn knob(ui: &mut Ui, cap: Color32, label: &str, spec: Spec, value: &mut f32) -> 
             .collect()
     };
     let shown = spec.position(*value);
-    painter.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(5.0, RAISED)));
+    painter.add(egui::Shape::line(
+        arc(0.0, 1.0),
+        Stroke::new(5.0, pal().raised),
+    ));
     painter.add(egui::Shape::line(arc(0.0, shown), Stroke::new(5.0, cap)));
     let dir = Vec2::angled(START + SWEEP * shown);
     painter.line_segment(
         [center + dir * 8.0, center + dir * 18.0],
-        Stroke::new(2.5, TEXT),
-    );
-    let hot = response.hovered() || response.dragged();
-    painter.text(
-        rect.center_bottom() - vec2(0.0, 2.0),
-        Align2::CENTER_BOTTOM,
-        format_value(spec.unit, *value),
-        FontId::proportional(13.5),
-        if hot { cap } else { TEXT },
+        Stroke::new(2.5, pal().text),
     );
     if response.has_focus() {
         painter.rect_stroke(
-            rect,
+            dial,
             CornerRadius::same(6),
-            Stroke::new(1.5, TEXT),
+            Stroke::new(1.5, pal().text),
             StrokeKind::Inside,
         );
     }
     let text = format!("{label} {}", format_value(spec.unit, *value));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, &text));
-    response
-        .on_hover_text("Drag or scroll. Hold Shift for fine control. Double-click for the preset.");
+    response.on_hover_text(
+        "Drag or scroll. Hold Shift for fine control. Double-click for the default.",
+    );
+    let field = Rect::from_center_size(
+        pos2(rect.center().x, rect.max.y - VALUE_H / 2.0),
+        vec2(84.0, VALUE_H - 2.0),
+    );
+    value_field(ui, field, label, spec, value);
     *value != before
+}
+
+/// A button that stays filled while it's on.
+fn switch(ui: &mut Ui, label: &str, color: Color32, on: &mut bool) {
+    let (fill, text) = if *on {
+        (color, pal().bg)
+    } else {
+        (pal().raised, pal().text)
+    };
+    let button = ui.add(egui::Button::new(RichText::new(label).color(text)).fill(fill));
+    if button.clicked() {
+        *on = !*on;
+    }
+    let on = *on;
+    button.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
 }
 
 /// One-of-several control that takes the stage's cap colour when selected.
@@ -1214,15 +1474,15 @@ fn segmented<S: AsRef<str>, T: Copy + PartialEq>(
     let widths: Vec<f32> = options
         .iter()
         .map(|(label, _)| {
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.as_ref().into(), font.clone(), TEXT);
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label.as_ref().into(), font.clone(), pal().text);
             galley.size().x + PADDING * 2.0
         })
         .collect();
     let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), HEIGHT), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), RAISED);
+        .rect_filled(rect, CornerRadius::same(6), pal().raised);
     let mut x = rect.min.x;
     let mut changed = false;
     for ((label, value), width) in options.iter().zip(widths) {
@@ -1242,9 +1502,9 @@ fn segmented<S: AsRef<str>, T: Copy + PartialEq>(
         if selected {
             painter.rect_filled(inner, CornerRadius::same(4), cap);
         } else if response.hovered() {
-            painter.rect_filled(inner, CornerRadius::same(4), LINE);
+            painter.rect_filled(inner, CornerRadius::same(4), pal().line);
         }
-        let color = if selected { BG } else { TEXT };
+        let color = if selected { pal().bg } else { pal().text };
         painter.text(
             segment.center(),
             Align2::CENTER_CENTER,
@@ -1256,7 +1516,7 @@ fn segmented<S: AsRef<str>, T: Copy + PartialEq>(
             painter.rect_stroke(
                 segment,
                 CornerRadius::same(5),
-                Stroke::new(1.5, TEXT),
+                Stroke::new(1.5, pal().text),
                 StrokeKind::Inside,
             );
         }
@@ -1278,12 +1538,16 @@ fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, label: &str) -> egui::Re
     let font = FontId::proportional(14.0);
     let text_width = ui
         .painter()
-        .layout_no_wrap(label.into(), font.clone(), TEXT)
+        .layout_no_wrap(label.into(), font.clone(), pal().text)
         .size()
         .x;
     let (rect, response) = ui.allocate_exact_size(vec2(text_width + 46.0, 32.0), Sense::click());
     let painter = ui.painter();
-    let fill = if response.hovered() { LINE } else { RAISED };
+    let fill = if response.hovered() {
+        pal().line
+    } else {
+        pal().raised
+    };
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     let center = pos2(rect.min.x + 19.0, rect.center().y);
     match icon {
@@ -1311,13 +1575,13 @@ fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, label: &str) -> egui::Re
         Align2::LEFT_CENTER,
         label,
         font,
-        TEXT,
+        pal().text,
     );
     if response.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.5, TEXT),
+            Stroke::new(1.5, pal().text),
             StrokeKind::Inside,
         );
     }
@@ -1345,7 +1609,7 @@ fn draw_meter(painter: &egui::Painter, rect: Rect, label: &str, db: f32) {
         Align2::CENTER_TOP,
         label,
         FontId::proportional(13.0),
-        MUTED,
+        pal().muted,
     );
     let readout = if db <= METER_FLOOR {
         "silent".to_string()
@@ -1357,10 +1621,10 @@ fn draw_meter(painter: &egui::Painter, rect: Rect, label: &str, db: f32) {
         Align2::CENTER_BOTTOM,
         readout,
         FontId::proportional(12.5),
-        TEXT,
+        pal().text,
     );
     let bar = Rect::from_center_size(rect.center(), vec2(16.0, rect.height() - 42.0));
-    painter.rect_filled(bar, CornerRadius::same(3), RAISED);
+    painter.rect_filled(bar, CornerRadius::same(3), pal().raised);
     let t = ((db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0);
     let segments = 24;
     for i in 0..segments {
@@ -1370,9 +1634,9 @@ fn draw_meter(painter: &egui::Painter, rect: Rect, label: &str, db: f32) {
         }
         let level = METER_FLOOR * (1.0 - lo);
         let color = match level {
-            l if l > -3.0 => METER_CLIP,
-            l if l > -12.0 => METER_HOT,
-            _ => METER_OK,
+            l if l > -3.0 => pal().meter_clip,
+            l if l > -12.0 => pal().meter_hot,
+            _ => pal().meter_ok,
         };
         let h = bar.height() / segments as f32;
         let y = bar.max.y - (i + 1) as f32 * h;
@@ -1401,11 +1665,11 @@ fn y_db(plot: Rect, range: f32, y: f32) -> f32 {
 }
 
 fn grid_label(painter: &egui::Painter, pos: Pos2, anchor: Align2, text: String) {
-    painter.text(pos, anchor, text, FontId::proportional(12.0), MUTED);
+    painter.text(pos, anchor, text, FontId::proportional(12.0), pal().muted);
 }
 
 fn freq_grid(painter: &egui::Painter, plot: Rect, range: f32) {
-    let line = Stroke::new(1.0, RAISED);
+    let line = Stroke::new(1.0, pal().raised);
     for f in [
         20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
     ] {
@@ -1422,7 +1686,11 @@ fn freq_grid(painter: &egui::Painter, plot: Rect, range: f32) {
     for i in -3..=3 {
         let db = i as f32 * step;
         let y = db_y(plot, range, db);
-        let stroke = if i == 0 { Stroke::new(1.0, LINE) } else { line };
+        let stroke = if i == 0 {
+            Stroke::new(1.0, pal().line)
+        } else {
+            line
+        };
         painter.line_segment([pos2(plot.min.x, y), pos2(plot.max.x, y)], stroke);
         grid_label(
             painter,
@@ -1453,10 +1721,17 @@ fn freq_curve(
 }
 
 /// Input level against output level, -80 to 0 dB on both axes.
-fn transfer(painter: &egui::Painter, plot: Rect, cap: Color32, out: impl Fn(f32) -> f32) {
+/// `level` marks where the mic is right now, before the other filters.
+fn transfer(
+    painter: &egui::Painter,
+    plot: Rect,
+    cap: Color32,
+    level: Option<f32>,
+    out: impl Fn(f32) -> f32,
+) {
     let x_of = |db: f32| plot.min.x + plot.width() * (db + 80.0) / 80.0;
     let y_of = |db: f32| plot.max.y - plot.height() * (db + 80.0) / 80.0;
-    let line = Stroke::new(1.0, RAISED);
+    let line = Stroke::new(1.0, pal().raised);
     for db in (-80..=0).step_by(20).map(|d| d as f32) {
         painter.line_segment(
             [pos2(x_of(db), plot.min.y), pos2(x_of(db), plot.max.y)],
@@ -1481,7 +1756,7 @@ fn transfer(painter: &egui::Painter, plot: Rect, cap: Color32, out: impl Fn(f32)
     }
     painter.line_segment(
         [pos2(x_of(-80.0), y_of(-80.0)), pos2(x_of(0.0), y_of(0.0))],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, pal().line),
     );
     let points: Vec<Pos2> = (0..=320)
         .map(|i| {
@@ -1490,6 +1765,15 @@ fn transfer(painter: &egui::Painter, plot: Rect, cap: Color32, out: impl Fn(f32)
         })
         .collect();
     painter.add(egui::Shape::line(points, Stroke::new(2.5, cap)));
+    if let Some(level) = level.filter(|l| *l > METER_FLOOR) {
+        let level = level.min(0.0);
+        let dot = pos2(x_of(level), y_of(out(level).clamp(-80.0, 0.0)));
+        painter.line_segment(
+            [pos2(dot.x, plot.max.y), dot],
+            Stroke::new(1.0, pal().muted),
+        );
+        painter.circle(dot, 6.0, pal().text, Stroke::new(2.0, cap));
+    }
 }
 
 fn history(painter: &egui::Painter, plot: Rect, cap: Color32, levels: &VecDeque<(f32, f32)>) {
@@ -1497,7 +1781,7 @@ fn history(painter: &egui::Painter, plot: Rect, cap: Color32, levels: &VecDeque<
     for db in (-60..=0).step_by(20).map(|d| d as f32) {
         painter.line_segment(
             [pos2(plot.min.x, y_of(db)), pos2(plot.max.x, y_of(db))],
-            Stroke::new(1.0, RAISED),
+            Stroke::new(1.0, pal().raised),
         );
         grid_label(
             painter,
@@ -1529,16 +1813,25 @@ fn history(painter: &egui::Painter, plot: Rect, cap: Color32, levels: &VecDeque<
             .map(|(i, v)| pos2(plot.min.x + (i + offset) as f32 * step, y_of(pick(v))))
             .collect()
     };
-    painter.add(egui::Shape::line(trace(|v| v.0), Stroke::new(1.5, MUTED)));
+    painter.add(egui::Shape::line(
+        trace(|v| v.0),
+        Stroke::new(1.5, pal().muted),
+    ));
     painter.add(egui::Shape::line(trace(|v| v.1), Stroke::new(2.5, cap)));
 
     let y = bottom + 7.0;
     let mut x = plot.center().x - 105.0;
-    for (label, color) in [("Your mic", MUTED), ("What apps hear", cap)] {
+    for (label, color) in [("Your mic", pal().muted), ("What apps hear", cap)] {
         painter.line_segment([pos2(x, y), pos2(x + 18.0, y)], Stroke::new(2.5, color));
         let font = FontId::proportional(12.5);
         x = painter
-            .text(pos2(x + 24.0, y), Align2::LEFT_CENTER, label, font, TEXT)
+            .text(
+                pos2(x + 24.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                pal().text,
+            )
             .max
             .x
             + 20.0;
@@ -1552,7 +1845,7 @@ fn history(painter: &egui::Painter, plot: Rect, cap: Color32, levels: &VecDeque<
             Align2::CENTER_CENTER,
             "Waiting for sound",
             FontId::proportional(14.0),
-            MUTED,
+            pal().muted,
         );
     }
 }
@@ -1586,6 +1879,23 @@ mod tests {
             let back = spec.value_at(spec.position(spec.preset));
             assert!((back - spec.preset).abs() < spec.preset.abs() * 1e-4 + 1e-3);
         }
+    }
+
+    #[test]
+    fn typed_values_are_understood() {
+        for (unit, text, expected) in [
+            (Unit::Hz, "4.80 kHz", 4800.0),
+            (Unit::Hz, "4,8k", 4800.0),
+            (Unit::Hz, "90", 90.0),
+            (Unit::Db, "-50.0 dB", -50.0),
+            (Unit::Ms, "1.5 s", 1500.0),
+            (Unit::Ms, "200 ms", 200.0),
+            (Unit::Ratio, "3.2:1", 3.2),
+            (Unit::Percent, "65 %", 65.0),
+        ] {
+            assert_eq!(parse_value(unit, text), Some(expected), "{text}");
+        }
+        assert_eq!(parse_value(Unit::Db, "loud"), None);
     }
 
     #[test]

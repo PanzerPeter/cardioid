@@ -1,14 +1,20 @@
 //! Filter chain model. `ports()` is the single source of truth: it feeds both
 //! the generated PipeWire config and the live parameter updates.
 
+use crate::plugins::Plugins;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 pub const NODE: &str = "cardioid";
 pub const CAPTURE: &str = "cardioid_capture";
 pub const SAMPLE_RATE: f32 = 48000.0;
+pub const INPUT_GAIN: f32 = 20.0;
+pub const EQ_GAIN: f32 = 12.0;
+pub const EQ_FREQ: (f32, f32) = (20.0, 20000.0);
+pub const EQ_Q: (f32, f32) = (0.2, 10.0);
+pub const ZOOM: (f32, f32) = (0.8, 1.5);
 
 pub const NOISE: usize = 0;
 pub const FILTER: usize = 1;
@@ -99,7 +105,7 @@ const OFF_ON: &[(&str, f32)] = &[("Off", 0.0), ("On", 1.0)];
 #[rustfmt::skip]
 pub const PARAMS: &[Param] = &[
     knob(NOISE, "nr.vad", "Voice threshold", Unit::Percent, (0.0, 99.0), 65.0, "nr:VAD Threshold (%)"),
-    knob(NOISE, "nr.grace", "Hold after speech", Unit::Ms, (0.0, 1000.0), 200.0, "nr:VAD Grace Period (ms)"),
+    knob(NOISE, "nr.grace", "Speech hold", Unit::Ms, (0.0, 1000.0), 200.0, "nr:VAD Grace Period (ms)"),
     knob(NOISE, "nr.retro", "Keep word starts", Unit::Ms, (0.0, 200.0), 0.0, "nr:Retroactive VAD Grace (ms)"),
     knob(FILTER, "hp.freq", "Cutoff", Unit::Hz, (20.0, 500.0), 90.0, "hp:f"),
     choice(FILTER, "hp.slope", "Slope", 1.0, "hp:s", &[("12 dB", 0.0), ("24 dB", 1.0), ("36 dB", 2.0), ("48 dB", 3.0)]),
@@ -151,21 +157,20 @@ pub struct Band {
     pub q: f32,
 }
 
-const fn bell(freq: f32, gain: f32) -> Band {
+const fn band(kind: u8, freq: f32, gain: f32, q: f32) -> Band {
     Band {
-        kind: BELL,
+        kind,
         freq,
         gain,
-        q: 4.36,
+        q,
     }
 }
 
-const OFF_BAND: Band = Band {
-    kind: 0,
-    freq: 1000.0,
-    gain: 0.0,
-    q: 1.0,
-};
+const fn bell(freq: f32, gain: f32) -> Band {
+    band(BELL, freq, gain, 4.36)
+}
+
+const OFF_BAND: Band = band(0, 1000.0, 0.0, 1.0);
 
 /// A small cut around 270 Hz and a lift across 3 to 5 kHz and near 9 kHz.
 pub const PRESET_EQ: [Band; 8] = [
@@ -184,6 +189,9 @@ pub const PRESET_EQ: [Band; 8] = [
 pub struct Settings {
     pub device: String,
     pub bypass: bool,
+    pub muted: bool,
+    pub light: bool,
+    pub zoom: f32,
     pub input_gain: f32,
     pub on: [bool; 7],
     pub values: BTreeMap<String, f32>,
@@ -195,12 +203,126 @@ impl Default for Settings {
         Self {
             device: String::new(),
             bypass: false,
+            muted: false,
+            light: false,
+            zoom: 1.0,
             input_gain: 0.0,
             on: [true; 7],
             values: BTreeMap::new(),
             eq: PRESET_EQ,
         }
     }
+}
+
+/// The part of the settings that shapes the sound. The mic, its gain and the
+/// window preferences stay as they are when a preset is applied.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct Preset {
+    pub on: [bool; 7],
+    pub values: BTreeMap<String, f32>,
+    pub eq: [Band; 8],
+}
+
+const NATURAL_EQ: [Band; 8] = [
+    band(BELL, 280.0, -1.5, 1.0),
+    band(BELL, 4000.0, 1.5, 0.8),
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+];
+const DEEP_EQ: [Band; 8] = [
+    band(LOW_SHELF, 140.0, 2.5, 0.7),
+    band(BELL, 320.0, -2.5, 1.2),
+    band(BELL, 3500.0, 2.0, 1.0),
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+    OFF_BAND,
+];
+
+type Builtin = (
+    &'static str,
+    &'static [usize],
+    &'static [(&'static str, f32)],
+    [Band; 8],
+);
+
+/// (name, stages turned off, differences from the defaults, equalizer)
+#[rustfmt::skip]
+const BUILTINS: &[Builtin] = &[
+    ("Broadcast", &[], &[], PRESET_EQ),
+    ("Natural", &[GATE], &[
+        ("nr.vad", 50.0), ("nr.grace", 300.0), ("hp.freq", 80.0),
+        ("comp.threshold", -20.0), ("comp.ratio", 2.0), ("comp.makeup", 3.0),
+    ], NATURAL_EQ),
+    ("Noisy room", &[], &[
+        ("nr.vad", 85.0), ("nr.retro", 20.0), ("hp.freq", 110.0), ("hp.slope", 2.0),
+        ("gate.threshold", -42.0), ("comp.ratio", 2.5), ("comp.makeup", 3.0),
+    ], PRESET_EQ),
+    ("Deep voice", &[], &[("hp.freq", 70.0)], DEEP_EQ),
+];
+
+pub fn builtin_presets() -> Vec<(String, Preset)> {
+    BUILTINS
+        .iter()
+        .map(|(name, off, values, eq)| {
+            let s = Settings {
+                on: std::array::from_fn(|stage| !off.contains(&stage)),
+                values: values.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                eq: *eq,
+                ..Default::default()
+            };
+            (name.to_string(), s.preset())
+        })
+        .collect()
+}
+
+/// A preset name is also its file name.
+pub fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 40
+        && !name.starts_with('.')
+        && !name.contains(|c: char| c == '/' || c.is_control())
+        && !BUILTINS.iter().any(|b| b.0.eq_ignore_ascii_case(name))
+}
+
+pub fn presets_dir() -> PathBuf {
+    config_home().join("cardioid/presets")
+}
+
+pub fn saved_presets(dir: &Path) -> Vec<(String, Preset)> {
+    let mut presets: Vec<(String, Preset)> = fs::read_dir(dir)
+        .into_iter()
+        .flat_map(|files| files.flatten())
+        .filter_map(|file| {
+            let path = file.path();
+            let name = path.file_stem()?.to_str()?.to_string();
+            if path.extension()? != "json" || !valid_preset_name(&name) {
+                return None;
+            }
+            // Same fields as the settings file, so it gets the same checks.
+            let s: Settings = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            Some((name, s.checked().preset()))
+        })
+        .collect();
+    presets.sort_by_key(|(name, _)| name.to_lowercase());
+    presets
+}
+
+pub fn save_preset(dir: &Path, name: &str, preset: &Preset) -> std::io::Result<()> {
+    write_json(&dir.join(format!("{name}.json")), preset)
+}
+
+/// Writes a whole new file first, so a crash can't leave half of one.
+fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().expect("config files have a parent"))?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(tmp, path)
 }
 
 pub fn db_to_gain(db: f32) -> f32 {
@@ -217,6 +339,48 @@ pub fn param(key: &str) -> &'static Param {
 impl Settings {
     pub fn get(&self, key: &str) -> f32 {
         self.values.get(key).copied().unwrap_or(param(key).preset)
+    }
+
+    pub fn preset(&self) -> Preset {
+        Preset {
+            on: self.on,
+            values: PARAMS
+                .iter()
+                .map(|p| (p.key.to_string(), self.get(p.key)))
+                .collect(),
+            eq: self.eq,
+        }
+    }
+
+    pub fn apply(&mut self, preset: &Preset) {
+        self.on = preset.on;
+        self.values = preset.values.clone();
+        self.eq = preset.eq;
+    }
+
+    /// Files can be edited or shared, so nothing out of range may reach a plugin.
+    fn checked(mut self) -> Self {
+        self.input_gain = self.input_gain.clamp(-INPUT_GAIN, INPUT_GAIN);
+        self.zoom = self.zoom.clamp(ZOOM.0, ZOOM.1);
+        self.values.retain(|key, value| {
+            let Some(p) = PARAMS.iter().find(|p| p.key == key) else {
+                return false;
+            };
+            if p.unit == Unit::Choice {
+                return p.choices.iter().any(|c| c.1 == *value);
+            }
+            *value = value.clamp(p.min, p.max);
+            true
+        });
+        for (b, preset) in self.eq.iter_mut().zip(PRESET_EQ) {
+            if !BAND_KINDS.iter().any(|(_, kind)| *kind == b.kind) {
+                *b = preset;
+            }
+            b.freq = b.freq.clamp(EQ_FREQ.0, EQ_FREQ.1);
+            b.gain = b.gain.clamp(-EQ_GAIN, EQ_GAIN);
+            b.q = b.q.clamp(EQ_Q.0, EQ_Q.1);
+        }
+        self
     }
 
     fn active(&self, stage: usize) -> bool {
@@ -239,7 +403,12 @@ impl Settings {
             ports.insert(format!("eq:g_{i}"), db_to_gain(b.gain));
             ports.insert(format!("eq:q_{i}"), b.q);
         }
-        ports.insert("mix:Gain 1".into(), db_to_gain(self.input_gain));
+        let gain = if self.muted {
+            0.0
+        } else {
+            db_to_gain(self.input_gain)
+        };
+        ports.insert("mix:Gain 1".into(), gain);
         let enabled = |stage| if self.active(stage) { 1.0 } else { 0.0 };
         ports.insert("nr:Dry Mix".into(), 1.0 - enabled(NOISE));
         ports.insert("hp:enabled".into(), enabled(FILTER));
@@ -251,74 +420,121 @@ impl Settings {
         ports
     }
 
+    /// Ports that differ from an earlier state.
+    pub fn changed_ports(&self, old: &BTreeMap<String, f32>) -> BTreeMap<String, f32> {
+        let mut ports = self.ports();
+        ports.retain(|k, v| old.get(k) != Some(v));
+        ports
+    }
+
     pub fn load() -> Self {
-        fs::read(settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Self::load_from(&settings_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(settings) => settings.checked(),
+            Err(e) => {
+                // Kept aside, because the next save would overwrite it.
+                let aside = path.with_extension("json.bad");
+                eprintln!("{}: {e}, moved to {}", path.display(), aside.display());
+                let _ = fs::rename(path, aside);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = settings_path();
-        fs::create_dir_all(path.parent().expect("settings file has a parent"))?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, path)
+        write_json(&settings_path(), self)
     }
 }
 
-fn settings_path() -> PathBuf {
-    let base = env::var_os("XDG_CONFIG_HOME")
+pub fn config_home() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").expect("HOME is set")).join(".config")
-        });
-    base.join("cardioid/settings.json")
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME is set")).join(".config"))
 }
 
+fn settings_path() -> PathBuf {
+    config_home().join("cardioid/settings.json")
+}
+
+#[derive(Clone, Copy)]
+pub enum Plugin {
+    Rnnoise,
+    Lv2(&'static str),
+}
+
+pub struct Node {
+    name: &'static str,
+    pub plugin: Plugin,
+    input: &'static str,
+    output: &'static str,
+}
+
+const fn lv2(
+    name: &'static str,
+    uri: &'static str,
+    input: &'static str,
+    output: &'static str,
+) -> Node {
+    Node {
+        name,
+        plugin: Plugin::Lv2(uri),
+        input,
+        output,
+    }
+}
+
+/// One plugin per stage, in stage order.
 #[rustfmt::skip]
-const NODES: &[(&str, &str, &str)] = &[
-    ("mix", "builtin", "label = mixer"),
-    ("nr", "ladspa", "plugin = librnnoise_ladspa label = noise_suppressor_mono"),
-    ("hp", "lv2", "plugin = \"http://lsp-plug.in/plugins/lv2/filter_mono\""),
-    ("gate", "lv2", "plugin = \"http://lsp-plug.in/plugins/lv2/gate_mono\""),
-    ("comp", "lv2", "plugin = \"http://lsp-plug.in/plugins/lv2/compressor_mono\""),
-    ("ds", "lv2", "plugin = \"http://calf.sourceforge.net/plugins/Deesser\""),
-    ("eq", "lv2", "plugin = \"http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono\""),
-    ("lim", "lv2", "plugin = \"http://lsp-plug.in/plugins/lv2/limiter_mono\""),
+pub const NODES: [Node; 7] = [
+    Node { name: "nr", plugin: Plugin::Rnnoise, input: "Input", output: "Output" },
+    lv2("hp", "http://lsp-plug.in/plugins/lv2/filter_mono", "in", "out"),
+    lv2("gate", "http://lsp-plug.in/plugins/lv2/gate_mono", "in", "out"),
+    lv2("comp", "http://lsp-plug.in/plugins/lv2/compressor_mono", "in", "out"),
+    lv2("ds", "http://calf.sourceforge.net/plugins/Deesser", "in_l", "out_l"),
+    lv2("eq", "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono", "in", "out"),
+    lv2("lim", "http://lsp-plug.in/plugins/lv2/limiter_mono", "in", "out"),
 ];
 
-const LINKS: &[(&str, &str)] = &[
-    ("mix:Out", "nr:Input"),
-    ("nr:Output", "hp:in"),
-    ("hp:out", "gate:in"),
-    ("gate:out", "comp:in"),
-    ("comp:out", "ds:in_l"),
-    ("ds:out_l", "eq:in"),
-    ("eq:out", "lim:in"),
-];
-
-/// Config for `pipewire -c`. The capture side is pinned to one device:
+/// Config for `pipewire -c`, with only the installed plugins in the chain. The capture side is pinned to one device:
 /// `dont-fallback` + `linger` make it wait silently when the mic is gone, so
 /// it can never pick up another source or a desktop monitor. `passive` keeps
 /// the mic closed while no app is listening.
-pub fn conf(s: &Settings) -> String {
+pub fn conf(s: &Settings, plugins: &Plugins) -> String {
     let ports = s.ports();
-    let nodes: String = NODES
-        .iter()
-        .map(|(name, kind, plugin)| {
-            let prefix = format!("{name}:");
-            let control: String = ports
-                .iter()
-                .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|k| format!("\"{k}\" = {v} ")))
-                .collect();
-            format!("{{ type = {kind} name = {name} {plugin} control = {{ {control}}} }}\n")
-        })
-        .collect();
-    let links: String = LINKS
-        .iter()
-        .map(|(o, i)| format!("{{ output = \"{o}\" input = \"{i}\" }}\n"))
-        .collect();
+    let node = |name: &str, plugin: &str| {
+        let prefix = format!("{name}:");
+        let control: String = ports
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|k| format!("\"{k}\" = {v} ")))
+            .collect();
+        format!("{{ name = {name} {plugin} control = {{ {control}}} }}\n")
+    };
+    let mut nodes = node("mix", "type = builtin label = mixer");
+    let mut links = String::new();
+    let mut last = "mix:Out".to_string();
+    for (n, _) in NODES.iter().zip(plugins.stages).filter(|(_, found)| *found) {
+        let plugin = match n.plugin {
+            Plugin::Rnnoise => {
+                let path = serde_json::to_string(&plugins.rnnoise.to_string_lossy())
+                    .expect("string serializes");
+                format!("type = ladspa plugin = {path} label = noise_suppressor_mono")
+            }
+            Plugin::Lv2(uri) => format!("type = lv2 plugin = \"{uri}\""),
+        };
+        nodes += &node(n.name, &plugin);
+        links += &format!(
+            "{{ output = \"{last}\" input = \"{}:{}\" }}\n",
+            n.name, n.input
+        );
+        last = format!("{}:{}", n.name, n.output);
+    }
     let target = serde_json::to_string(&s.device).expect("string serializes");
     format!(
         r#"context.properties = {{ log.level = 2 }}
@@ -338,7 +554,7 @@ context.modules = [
     links = [
 {links}    ]
     inputs = [ "mix:In 1" ]
-    outputs = [ "lim:out" ]
+    outputs = [ "{last}" ]
   }}
   capture.props = {{
     node.name = "{CAPTURE}"
@@ -441,6 +657,103 @@ mod tests {
         assert!((a - b).abs() < tol, "{a} != {b}");
     }
 
+    fn all_plugins() -> Plugins {
+        Plugins {
+            stages: [true; 7],
+            rnnoise: "/lib/rnnoise.so".into(),
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("cardioid-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_plugins_are_left_out_and_the_rest_stays_connected() {
+        let mut plugins = all_plugins();
+        plugins.stages[NOISE] = false;
+        plugins.stages[DEESSER] = false;
+        plugins.stages[LIMITER] = false;
+        let c = conf(&Settings::default(), &plugins);
+        assert!(!c.contains("ladspa") && !c.contains("Deesser"));
+        assert!(c.contains(r#"output = "mix:Out" input = "hp:in""#));
+        assert!(c.contains(r#"output = "comp:out" input = "eq:in""#));
+        assert!(c.contains(r#"outputs = [ "eq:out" ]"#));
+
+        plugins.stages = [false; 7];
+        assert!(conf(&Settings::default(), &plugins).contains(r#"outputs = [ "mix:Out" ]"#));
+    }
+
+    #[test]
+    fn mute_wins_over_input_gain_and_bypass() {
+        let s = Settings {
+            muted: true,
+            bypass: true,
+            input_gain: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(s.ports()["mix:Gain 1"], 0.0);
+    }
+
+    #[test]
+    fn builtin_presets_are_in_range_and_keep_mic_choices() {
+        for (name, preset) in builtin_presets() {
+            let mut s = Settings {
+                device: "mic".into(),
+                input_gain: 7.0,
+                ..Default::default()
+            };
+            s.apply(&preset);
+            assert_eq!(s.clone().checked().preset(), preset, "{name}");
+            assert_eq!((s.device.as_str(), s.input_gain), ("mic", 7.0));
+        }
+        assert_eq!(builtin_presets()[0].1, Settings::default().preset());
+    }
+
+    #[test]
+    fn saved_presets_round_trip_and_reject_unsafe_names() {
+        let dir = scratch("presets");
+        let mut s = Settings::default();
+        s.values.insert("comp.ratio".into(), 5.0);
+        save_preset(&dir, "My voice 2.0", &s.preset()).unwrap();
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        assert_eq!(
+            saved_presets(&dir),
+            vec![("My voice 2.0".to_string(), s.preset())]
+        );
+        fs::remove_dir_all(dir).unwrap();
+        for bad in ["", "../x", ".hidden", "broadcast", "a\nb"] {
+            assert!(!valid_preset_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let dir = scratch("settings");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{ \"device\": ").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        assert!(!path.exists());
+        assert!(dir.join("settings.json.bad").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn out_of_range_values_are_corrected() {
+        let s: Settings = serde_json::from_str(
+            r#"{"input_gain":900,"zoom":0,"values":{"comp.ratio":1e30,"hp.slope":7,"nope":1}}"#,
+        )
+        .unwrap();
+        let s = s.checked();
+        assert_eq!((s.input_gain, s.zoom), (INPUT_GAIN, ZOOM.0));
+        assert_eq!(s.get("comp.ratio"), 20.0);
+        assert_eq!(s.get("hp.slope"), 1.0);
+        assert!(!s.values.contains_key("nope"));
+    }
+
     #[test]
     fn preset_maps_to_plugin_units() {
         let p = Settings::default().ports();
@@ -498,7 +811,7 @@ mod tests {
             device: "alsa_input.a\"b".into(),
             ..Default::default()
         };
-        let c = conf(&s);
+        let c = conf(&s, &all_plugins());
         assert!(c.contains(r#"target.object = "alsa_input.a\"b""#));
         assert!(c.contains("node.dont-fallback = true"));
         assert!(c.contains("node.linger = true"));

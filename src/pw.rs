@@ -3,7 +3,8 @@
 use crate::chain::CAPTURE;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +16,23 @@ pub fn runtime_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("cardioid")
+}
+
+/// Sends one request to the running service.
+pub fn tell_service(request: &str) -> io::Result<()> {
+    UnixStream::connect(runtime_dir().join("socket"))?.write_all(request.as_bytes())
+}
+
+/// Output of the filter process, rewritten on every start.
+pub fn chain_log() -> PathBuf {
+    runtime_dir().join("chain.log")
+}
+
+/// The first error is the cause, later ones only report what it broke.
+fn first_error(log: &str) -> Option<String> {
+    let line = log.lines().find(|l| l.starts_with("[E]"))?;
+    let message = line.rsplit_once("()] ").map_or(line, |(_, m)| m);
+    Some(message.trim().to_string())
 }
 
 /// Spawns a child that dies with the thread that spawned it.
@@ -37,6 +55,8 @@ pub struct Graph {
     /// (node name, description) of real capture devices.
     pub mics: Vec<(String, String)>,
     pub capture_id: Option<u32>,
+    /// Why the filters aren't running, when PipeWire said so.
+    pub error: Option<String>,
 }
 
 /// Only hardware nodes qualify, so a virtual or monitor source can't be picked.
@@ -65,19 +85,36 @@ pub fn graph() -> Graph {
         .unwrap_or_default()
 }
 
+pub fn graph_with_error() -> Graph {
+    let mut graph = graph();
+    if graph.capture_id.is_none() {
+        graph.error = std::fs::read_to_string(chain_log())
+            .ok()
+            .and_then(|log| first_error(&log));
+    }
+    graph
+}
+
 /// The default source, but only if it is a real mic. A virtual source (another
 /// filter app, a sink monitor, Cardioid itself) must never become the input.
+/// When the default is virtual, a mic is still certain if there is only one.
 pub fn default_mic() -> Option<String> {
-    let out = Command::new("pactl")
+    let default = Command::new("pactl")
         .arg("get-default-source")
         .output()
-        .ok()?;
-    let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    graph()
-        .mics
-        .iter()
-        .any(|(mic, _)| *mic == name)
-        .then_some(name)
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    pick_mic(&graph().mics, &default)
+}
+
+fn pick_mic(mics: &[(String, String)], default: &str) -> Option<String> {
+    match mics {
+        [(only, _)] => Some(only.clone()),
+        _ => mics
+            .iter()
+            .find(|(name, _)| name == default)
+            .map(|(name, _)| name.clone()),
+    }
 }
 
 pub fn set_ports(ports: &BTreeMap<String, f32>) {
@@ -268,6 +305,24 @@ mod tests {
             + 4;
         let declared = u32::from_le_bytes(wav[data..data + 4].try_into().unwrap());
         assert!(declared > 48000, "only {declared} bytes declared");
+    }
+
+    #[test]
+    fn a_virtual_default_is_never_picked() {
+        let mic = |n: &str| (n.to_string(), n.to_string());
+        assert_eq!(pick_mic(&[mic("a"), mic("b")], "b"), Some("b".into()));
+        assert_eq!(pick_mic(&[mic("a"), mic("b")], "rnnoise_source"), None);
+        assert_eq!(pick_mic(&[mic("a")], "rnnoise_source"), Some("a".into()));
+        assert_eq!(pick_mic(&[], "x.monitor"), None);
+    }
+
+    #[test]
+    fn the_first_logged_error_is_the_reason() {
+        let log = "[W][1] x | [a.c: 1 f()] careful\n\
+            [E][19:06:05.24] spa.filter-graph | [  filter-graph.c: 1021 descriptor_load()] cannot create label nosuch\n\
+            [E][19:06:05.25] default | [ pipewire.c: 124 main()] failed to create context\n";
+        assert_eq!(first_error(log).unwrap(), "cannot create label nosuch");
+        assert_eq!(first_error("all fine"), None);
     }
 
     #[test]
