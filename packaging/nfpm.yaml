@@ -1,0 +1,28 @@
+# The .deb and .rpm. build.sh runs this inside the unpacked release folder.
+name: cardioid
+arch: ${PKG_ARCH}
+version: ${VERSION}
+section: sound
+maintainer: PanzerPeter <PanzerPeter@users.noreply.github.com>
+homepage: https://github.com/PanzerPeter/cardioid
+license: MIT AND GPL-3.0-only AND OFL-1.1
+description: |
+  Filtered virtual microphone for PipeWire
+  Cleans up one physical microphone and offers the result to OBS, Discord and
+  other apps as an input called Cardioid.
+contents:
+  - { src: cardioid, dst: /usr/bin/cardioid, file_info: { mode: 0755 } }
+  - { src: lib/cardioid/, dst: /usr/lib/cardioid/, type: tree }
+  - { src: packaging/cardioid.desktop, dst: /usr/share/applications/cardioid.desktop }
+  - { src: "assets/*.svg", dst: /usr/share/icons/hicolor/scalable/apps/ }
+  - { src: LICENSE, dst: /usr/share/doc/cardioid/copyright, packager: deb }
+  - { src: LICENSE, dst: /usr/share/licenses/cardioid/LICENSE, packager: rpm }
+overrides:
+  deb:
+    depends: [libc6 (>= 2.35), pipewire-bin, wireplumber, pulseaudio-utils]
+    # Ubuntu 26.04 split LV2 support into modules-extra. Where that package
+    # doesn't exist, a recommendation is ignored.
+    recommends: [lsp-plugins-lv2, calf-plugins, libspa-0.2-modules-extra]
+  rpm:
+    depends: [pipewire, pipewire-utils, wireplumber, pulseaudio-utils]
+    recommends: [lsp-plugins-lv2, lv2-calf-plugins, pipewire-module-filter-chain-lv2]

@@ -1,0 +1,10 @@
+librnnoise_ladspa.so is the noise reduction plugin "noise-suppression-for-voice"
+by werman, a separate program that PipeWire loads. It is built without changes
+and licensed under the GNU GPL version 3, see LICENSE.noise-suppression. The
+RNNoise library inside it is under the BSD license in COPYING.rnnoise.
+
+Source: https://github.com/werman/noise-suppression-for-voice
+Commit: @COMMIT@
+
+The same source is attached to every Cardioid release on
+https://github.com/PanzerPeter/cardioid/releases

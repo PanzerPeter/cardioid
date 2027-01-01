@@ -17,3 +17,42 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  packages:
+    # The same runner and script as a release.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/cardioid*
+
+  distros:
+    needs: packages
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:13
+          # PipeWire there is built without LV2, so only noise reduction works.
+          - { image: "ubuntu:24.04", without: hp gate comp ds eq lim }
+          - image: ubuntu:26.04
+          - image: fedora:latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - name: Install the package
+        run: packaging/install-test.sh dist
+      - name: Run the filters against fake mics
+        run: tests/distro.sh /usr/bin/cardioid
+        env:
+          WITHOUT: ${{ matrix.without }}

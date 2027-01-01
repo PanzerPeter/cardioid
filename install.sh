@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 
 bin="$HOME/.local/bin/cardioid"
+lib="$HOME/.local/lib/cardioid"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/scalable/apps"
 autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
@@ -12,11 +13,12 @@ autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 if [ "${1:-}" = "--uninstall" ]; then
     pkill -x cardioid || true
     rm -f "$bin" "$apps/cardioid.desktop" "$autostart/cardioid.desktop" "$icons/cardioid.svg" "$icons/cardioid-muted.svg"
+    rm -rf "$lib"
     echo "Removed Cardioid."
     exit 0
 fi
 
-for tool in pipewire pw-cli pw-dump pw-metadata pw-record pw-play pactl; do
+for tool in pipewire pw-cli pw-dump pw-link pw-loopback pw-metadata pw-record pw-play pactl; do
     command -v "$tool" >/dev/null || { echo "Missing $tool, see Requirements in the README." >&2; exit 1; }
 done
 
@@ -25,6 +27,10 @@ if command -v pacman >/dev/null; then
     hint="sudo pacman -S --needed lsp-plugins-lv2 calf noise-suppression-for-voice"
 elif command -v apt-get >/dev/null; then
     hint="sudo apt install lsp-plugins-lv2 calf-plugins"
+    # Ubuntu 26.04 split LV2 support out of PipeWire's own package.
+    if apt-cache show libspa-0.2-modules-extra >/dev/null 2>&1; then
+        hint="$hint libspa-0.2-modules-extra"
+    fi
 elif command -v dnf >/dev/null; then
     hint="sudo dnf install lsp-plugins-lv2 lv2-calf-plugins pipewire-module-filter-chain-lv2"
 else
@@ -48,39 +54,20 @@ mkdir -p "$(dirname "$bin")" "$apps" "$icons" "$autostart"
 pkill -x cardioid || true
 install -m755 "$built" "$bin"
 install -m644 assets/cardioid.svg assets/cardioid-muted.svg "$icons/"
+# RNNoise comes with the release downloads.
+if [ -d ./lib/cardioid ]; then
+    mkdir -p "$lib"
+    install -m644 ./lib/cardioid/* "$lib/"
+fi
 
+# $1 is added to the main command.
 entry() {
-    cat <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=Cardioid
-Comment=Filtered virtual microphone for OBS, Discord and other apps
-Exec="$bin"$1
-Icon=cardioid
-Categories=AudioVideo;Audio;Mixer;
-Keywords=microphone;noise;voice;pipewire;
-StartupWMClass=cardioid
-DESKTOP
+    sed -e "s|^Exec=cardioid\$|Exec=\"$bin\"$1|" -e "s|^Exec=cardioid |Exec=\"$bin\" |" packaging/cardioid.desktop
 }
-{
-    entry ""
-    cat <<DESKTOP
-Actions=mute;bypass;quit;
-
-[Desktop Action mute]
-Name=Mute or unmute
-Exec="$bin" --toggle-mute
-
-[Desktop Action bypass]
-Name=Bypass filters on or off
-Exec="$bin" --toggle-bypass
-
-[Desktop Action quit]
-Name=Quit
-Exec="$bin" --quit
-DESKTOP
-} > "$apps/cardioid.desktop"
-if [ "$login" = yes ]; then entry " --background" > "$autostart/cardioid.desktop"; fi
+entry "" > "$apps/cardioid.desktop"
+if [ "$login" = yes ]; then
+    entry " --background" | sed -e '/^Actions=/,$d' > "$autostart/cardioid.desktop"
+fi
 
 # Running KDE processes index icon folders at startup, so a new icon stays
 # missing until they rescan. Must happen before the tray item registers.

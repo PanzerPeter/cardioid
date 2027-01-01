@@ -2,10 +2,12 @@
 //! stage's controls below it.
 
 use crate::chain::{
-    self, Band, COMPRESSOR, DEESSER, EQ, FILTER, GATE, LIMITER, NODE, NOISE, Param, Preset,
-    Settings, Unit,
+    self, Band, COMPRESSOR, Channel, DEESSER, EQ, FILTER, GATE, HIGH_SHELF, LIMITER, LOW_SHELF,
+    NODE, NOISE, Param, Preset, Settings, Unit,
 };
-use crate::pw::{self, Graph, Meter};
+use crate::pw::{self, Block, Graph, Meter, Mic};
+use crate::setup::{self, Outcome};
+use crate::spectrum;
 use crate::theme::{self, medium, pal};
 use crate::{autostart, plugins};
 use eframe::egui::{
@@ -38,6 +40,7 @@ const BLURBS: [&str; 7] = [
     "Shapes the tone. Drag a point on the curve, scroll over it to change its width.",
     "Stops loud moments from clipping. This is the last stage before your apps.",
 ];
+const DEEP_FILTER_BLURB: &str = "Removes noise with a larger neural network. Needs more processor time and memory than RNNoise.";
 
 const METER_FLOOR: f32 = -60.0;
 const LEVEL_STEP: Duration = Duration::from_millis(33);
@@ -50,6 +53,8 @@ const EQ_RANGE: f32 = chain::EQ_GAIN;
 const SIZE: Vec2 = vec2(1000.0, 700.0);
 const MIN_SIZE: Vec2 = vec2(900.0, 660.0);
 const METER_RETRY: Duration = Duration::from_secs(1);
+
+const DEEP_FILTER: &str = "the DeepFilterNet LADSPA plugin";
 
 /// What to install when a stage's plugin is missing.
 const PACKAGES: [&str; 7] = [
@@ -99,6 +104,13 @@ fn engine(rx: Receiver<Settings>, mut applied: Settings) {
                 if latest.device != applied.device {
                     pw::set_device(&latest.device);
                 }
+                if latest.deep_filter != applied.deep_filter {
+                    // The service reads the file, so it has to be there first.
+                    if let Err(e) = latest.save() {
+                        eprintln!("save settings: {e}");
+                    }
+                    let _ = pw::tell_service("restart");
+                }
                 applied = latest;
                 dirty = true;
                 std::thread::sleep(Duration::from_millis(30));
@@ -126,6 +138,8 @@ struct Levels {
     output: f32,
     history: VecDeque<(f32, f32)>,
     silent_steps: u32,
+    /// Linear input and output peaks since the last step.
+    heard: (f32, f32),
 }
 
 impl Levels {
@@ -136,17 +150,22 @@ impl Levels {
             output: METER_FLOOR,
             history: VecDeque::with_capacity(HISTORY),
             silent_steps: 0,
+            heard: (0.0, 0.0),
         }
     }
 
-    /// `read` returns the linear input and output peaks since it last ran.
-    fn advance(&mut self, now: Instant, read: impl FnOnce() -> (f32, f32)) {
+    fn hear(&mut self, input: &[Block], output: &[Block]) {
+        let peak = |from: f32, blocks: &[Block]| blocks.iter().map(|b| b.peak).fold(from, f32::max);
+        self.heard = (peak(self.heard.0, input), peak(self.heard.1, output));
+    }
+
+    fn advance(&mut self, now: Instant) {
         let steps = (now - self.last).as_millis() as u32 / LEVEL_STEP.as_millis() as u32;
         if steps == 0 {
             return;
         }
         self.last += LEVEL_STEP * steps;
-        let (input, output) = read();
+        let (input, output) = std::mem::take(&mut self.heard);
         self.silent_steps = if input == 0.0 {
             self.silent_steps + steps
         } else {
@@ -208,20 +227,19 @@ struct TestRecorder {
 }
 
 impl TestRecorder {
-    fn record(&mut self, device: &str) {
+    fn record(&mut self, device: &str, channel: Channel) {
         self.stop_playback();
         self.length = None;
         self.error = None;
-        let started =
-            pw::record(NODE, &Take::Filtered.path()).and_then(|filtered| {
-                match pw::record(device, &Take::Original.path()) {
-                    Ok(original) => Ok((filtered, original)),
-                    Err(e) => {
-                        pw::stop_recording(filtered);
-                        Err(e)
-                    }
+        let started = pw::record(NODE, Channel::Mix, &Take::Filtered.path()).and_then(|filtered| {
+            match pw::record(device, channel, &Take::Original.path()) {
+                Ok(original) => Ok((filtered, original)),
+                Err(e) => {
+                    pw::stop_recording(filtered);
+                    Err(e)
                 }
-            });
+            }
+        });
         match started {
             Ok((filtered, original)) => {
                 self.state = TestState::Recording {
@@ -291,6 +309,44 @@ impl TestRecorder {
     }
 }
 
+/// The guided setup. Time is counted in sound received, so a window that isn't
+/// drawn for a moment doesn't cut it short.
+enum SetupStep {
+    Quiet(Vec<Block>),
+    Talk(Vec<Block>, Vec<Block>),
+    Done(Result<Option<&'static str>, &'static str>),
+}
+
+impl SetupStep {
+    fn hear(&mut self, blocks: &[Block], settings: &Settings) -> Option<Settings> {
+        let full = |heard: &[Block], seconds: f32| {
+            heard.len() as f32 >= seconds * setup::BLOCKS_PER_SECOND
+        };
+        match self {
+            SetupStep::Quiet(quiet) => {
+                quiet.extend(blocks);
+                if full(quiet, setup::QUIET_SECONDS) {
+                    *self = SetupStep::Talk(std::mem::take(quiet), Vec::new());
+                }
+            }
+            SetupStep::Talk(quiet, talk) => {
+                talk.extend(blocks);
+                if full(talk, setup::TALK_SECONDS) {
+                    match setup::analyse(settings, quiet, talk) {
+                        Ok(Outcome { settings, advice }) => {
+                            *self = SetupStep::Done(Ok(advice));
+                            return Some(settings);
+                        }
+                        Err(problem) => *self = SetupStep::Done(Err(problem)),
+                    }
+                }
+            }
+            SetupStep::Done(_) => {}
+        }
+        None
+    }
+}
+
 struct App {
     settings: Settings,
     sent: Settings,
@@ -300,8 +356,12 @@ struct App {
     band: usize,
     input: Option<Meter>,
     output: Option<Meter>,
-    metered_device: String,
+    metered: (String, Channel),
     levels: Levels,
+    spectrum: [f32; spectrum::BINS],
+    setup: Option<SetupStep>,
+    /// Plays the filtered mic back while "Hear myself" is on.
+    monitor: Option<Child>,
     test: TestRecorder,
     mic_ready: bool,
     /// (settings before a preset, settings with the preset)
@@ -309,7 +369,7 @@ struct App {
     builtin: Vec<(String, Preset)>,
     saved: Vec<(String, Preset)>,
     new_preset: String,
-    installed: [bool; 7],
+    plugins: plugins::Plugins,
     autostart: bool,
     meter_retry: Instant,
     /// Changes the service made: "muted true", "bypass false".
@@ -363,8 +423,11 @@ impl App {
             band: 0,
             input: None,
             output: None,
-            metered_device: String::new(),
+            metered: (String::new(), Channel::Mix),
             levels: Levels::new(Instant::now()),
+            spectrum: [spectrum::FLOOR_DB; spectrum::BINS],
+            setup: None,
+            monitor: None,
             test: TestRecorder {
                 state: TestState::Idle,
                 length: None,
@@ -375,7 +438,7 @@ impl App {
             builtin: chain::builtin_presets(),
             saved: chain::saved_presets(&chain::presets_dir()),
             new_preset: String::new(),
-            installed: plugins::detect().stages,
+            plugins: plugins::detect(),
             autostart: autostart::enabled(),
             meter_retry: Instant::now(),
             changes,
@@ -384,22 +447,44 @@ impl App {
     }
 
     fn update_meters(&mut self) {
-        if self.metered_device != self.settings.device {
+        let metered = (self.settings.device.clone(), self.settings.channel);
+        if self.metered != metered {
             self.input = None;
-            self.metered_device = self.settings.device.clone();
+            self.metered = metered;
             self.meter_retry = Instant::now();
+        }
+        // A mic that is gone must not be measured: WirePlumber 0.4 would hand
+        // us another one.
+        let connected = self.mic().is_some();
+        if !connected {
+            self.input = None;
         }
         // Not on every frame: while PipeWire is down each try fails at once.
         if Instant::now() >= self.meter_retry {
             self.meter_retry = Instant::now() + METER_RETRY;
-            restart_if_dead(&mut self.input, &self.metered_device);
-            restart_if_dead(&mut self.output, NODE);
+            if connected {
+                restart_if_dead(&mut self.input, &self.metered.0, self.metered.1);
+            }
+            restart_if_dead(&mut self.output, NODE, Channel::Mix);
         }
-        let (input, output) = (&self.input, &self.output);
-        self.levels.advance(Instant::now(), || {
-            let peak = |meter: &Option<Meter>| meter.as_ref().map_or(0.0, Meter::take);
-            (peak(input), peak(output))
-        });
+        let take = |meter: &Option<Meter>| meter.as_ref().map(Meter::take).unwrap_or_default();
+        let (input, output) = (take(&self.input), take(&self.output));
+        if let Some(step) = &mut self.setup
+            && let Some(tuned) = step.hear(&input, &self.settings)
+        {
+            let before = std::mem::replace(&mut self.settings, tuned);
+            self.undo = Some((before, self.settings.clone()));
+        }
+        self.levels.hear(&input, &output);
+        self.levels.advance(Instant::now());
+    }
+
+    fn mic(&self) -> Option<Mic> {
+        let graph = self.graph.lock().expect("graph lock");
+        let mics = &graph.as_ref()?.mics;
+        mics.iter()
+            .find(|m| m.name == self.settings.device)
+            .cloned()
     }
 
     fn take_changes(&mut self) {
@@ -409,7 +494,14 @@ impl App {
                 "muted false" => self.settings.muted = false,
                 "bypass true" => self.settings.bypass = true,
                 "bypass false" => self.settings.bypass = false,
-                _ => {}
+                other => {
+                    let name = other.strip_prefix("preset ").unwrap_or_default();
+                    self.saved = chain::saved_presets(&chain::presets_dir());
+                    let mut all = self.builtin.iter().chain(&self.saved);
+                    if let Some((_, preset)) = all.find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                        self.settings.apply(preset);
+                    }
+                }
             }
         }
     }
@@ -417,22 +509,23 @@ impl App {
     fn header(&mut self, ui: &mut Ui) {
         let graph = self.graph.lock().expect("graph lock").clone();
         let mics = graph.as_ref().map(|g| g.mics.clone()).unwrap_or_default();
-        let current = mics.iter().find(|(name, _)| *name == self.settings.device);
+        let current = mics.iter().find(|mic| mic.name == self.settings.device);
         let shown = match current {
-            Some((_, label)) => label.as_str(),
+            Some(mic) => mic.label.as_str(),
             None if graph.is_none() => "Looking for microphones",
             None if self.settings.device.is_empty() => "Choose a microphone",
             None => "Not connected",
         };
         row(ui, |ui| {
             let label = ui.label(RichText::new("Microphone").color(pal().muted));
+            let mut device = self.settings.device.clone();
             egui::ComboBox::from_id_salt("mic")
                 .width(280.0)
                 .truncate()
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    for (name, label) in &mics {
-                        ui.selectable_value(&mut self.settings.device, name.clone(), label);
+                    for mic in &mics {
+                        ui.selectable_value(&mut device, mic.name.clone(), &mic.label);
                     }
                     if mics.is_empty() {
                         ui.label(RichText::new("No microphone found").color(pal().muted));
@@ -440,82 +533,118 @@ impl App {
                 })
                 .response
                 .labelled_by(label.id);
-            ui.add_space(12.0);
-            let label = ui.label(RichText::new("Input gain").color(pal().muted));
-            let range = -chain::INPUT_GAIN..=chain::INPUT_GAIN;
-            let gain = ui
-                .add(
-                    egui::Slider::new(&mut self.settings.input_gain, range)
-                        .suffix(" dB")
-                        .fixed_decimals(1),
-                )
-                .labelled_by(label.id);
-            if gain.double_clicked() {
-                self.settings.input_gain = 0.0;
+            if device != self.settings.device {
+                self.settings.switch_device(&device);
+                self.setup = None;
+            }
+            if current.is_some_and(|mic| mic.channels > 1) {
+                ui.add_space(6.0);
+                let inputs = [
+                    ("Mix", Channel::Mix),
+                    ("Left / 1", Channel::First),
+                    ("Right / 2", Channel::Second),
+                ];
+                if segmented(ui, pal().caps[GATE], &inputs, &mut self.settings.channel) {
+                    self.setup = None;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.settings_menu(ui);
+                self.settings_menu(ui, graph.as_ref());
                 switch(ui, "Bypass all", pal().warn, &mut self.settings.bypass);
                 switch(ui, "Mute", pal().meter_clip, &mut self.settings.muted);
+            });
+        });
+        row(ui, |ui| {
+            let gains = [
+                ("Input gain", -chain::INPUT_GAIN, chain::INPUT_GAIN, 0.0),
+                (
+                    "Output level",
+                    chain::OUTPUT_GAIN.0,
+                    chain::OUTPUT_GAIN.1,
+                    -1.0,
+                ),
+            ];
+            let s = &mut self.settings;
+            for ((name, min, max, normal), value) in gains
+                .into_iter()
+                .zip([&mut s.input_gain, &mut s.output_gain])
+            {
+                let label = ui.label(RichText::new(name).color(pal().muted));
+                let slider = egui::Slider::new(value, min..=max)
+                    .suffix(" dB")
+                    .fixed_decimals(1);
+                if ui.add(slider).labelled_by(label.id).double_clicked() {
+                    *value = normal;
+                }
+                ui.add_space(12.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.preset_controls(ui);
             });
         });
 
         let running = graph.as_ref().is_none_or(|g| g.capture_id.is_some());
         let connected = graph.is_none() || current.is_some();
         self.mic_ready = running && connected;
-        let missing: Vec<&str> = (0..7)
-            .filter(|i| !self.installed[*i])
-            .map(|i| SHORT[i])
-            .collect();
-        let warn = pal().warn;
-        let (message, color): (String, Color32) = if let Some(problem) = &self.problem {
-            (problem.clone(), warn)
-        } else if !running {
-            match graph.and_then(|g| g.error) {
-                Some(error) => (format!("The filters can't start: {error}"), warn),
-                None => ("The filters aren't running yet.".into(), warn),
-            }
-        } else if self.settings.device.is_empty() {
-            ("Choose your microphone to start.".into(), warn)
-        } else if !connected {
-            (
-                "This microphone isn't connected. Cardioid stays silent until it's back.".into(),
-                warn,
-            )
-        } else if self.settings.muted {
-            ("Muted. Apps hear silence.".into(), warn)
-        } else if self.levels.mic_is_silent() {
-            (
-                "This microphone is sending pure silence. Check its mute switch and gain.".into(),
-                warn,
-            )
-        } else if self.settings.bypass {
-            (
-                "All filters are bypassed. Apps hear your raw microphone.".into(),
-                warn,
-            )
-        } else if !missing.is_empty() {
-            (
-                format!(
-                    "Not installed: {}. Select a stage for details.",
-                    missing.join(", ")
-                ),
-                warn,
-            )
-        } else {
-            (
-                "Pick Cardioid as the input in OBS, Discord or any other app.".into(),
-                pal().muted,
-            )
-        };
+        let (message, color) = self.status(graph.as_ref(), running, connected);
         row(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.preset_controls(ui);
+                let views = [("Simple", true), ("Advanced", false)];
+                segmented(ui, pal().caps[GATE], &views, &mut self.settings.simple);
+                let ready = self.mic_ready && current.is_some() && self.setup.is_none();
+                let button = ui
+                    .add_enabled(ready, egui::Button::new("Set up my mic"))
+                    .on_hover_text("Listens to your room and your voice, then sets the levels.");
+                if button.clicked() {
+                    self.setup = Some(SetupStep::Quiet(Vec::new()));
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(message).color(color)).truncate());
                 });
             });
         });
+    }
+
+    fn installed(&self) -> [bool; 7] {
+        self.plugins.stages(self.settings.deep_filter)
+    }
+
+    /// The most important thing to know right now, and its colour.
+    fn status(&self, graph: Option<&Graph>, running: bool, connected: bool) -> (String, Color32) {
+        let installed = self.installed();
+        let missing: Vec<&str> = (0..7)
+            .filter(|i| !installed[*i])
+            .map(|i| SHORT[i])
+            .collect();
+        let problem = if let Some(problem) = &self.problem {
+            problem.clone()
+        } else if !running {
+            match graph.and_then(|g| g.error.as_ref()) {
+                Some(error) => format!("The filters can't start: {error}"),
+                None => "The filters aren't running yet.".into(),
+            }
+        } else if self.settings.device.is_empty() {
+            "Choose your microphone to start.".into()
+        } else if !connected {
+            "This microphone isn't connected. Cardioid stays silent until it's back.".into()
+        } else if self.settings.muted {
+            "Muted. Apps hear silence.".into()
+        } else if self.levels.mic_is_silent() {
+            "This microphone is sending pure silence. Check its mute switch and gain.".into()
+        } else if self.settings.bypass {
+            "All filters are bypassed. Apps hear your raw microphone.".into()
+        } else if !missing.is_empty() {
+            let missing = missing.join(", ");
+            format!("Not installed: {missing}. Select a stage under Advanced for details.")
+        } else {
+            let hint = if graph.is_some_and(|g| g.default_source == NODE) {
+                "Cardioid is the default microphone. Apps use it unless told otherwise."
+            } else {
+                "Pick Cardioid as the input in OBS, Discord or any other app."
+            };
+            return (hint.into(), pal().muted);
+        };
+        (problem, pal().warn)
     }
 
     /// Laid out right to left.
@@ -614,7 +743,7 @@ impl App {
             });
     }
 
-    fn settings_menu(&mut self, ui: &mut Ui) {
+    fn settings_menu(&mut self, ui: &mut Ui, graph: Option<&Graph>) {
         let button = ui.button("Settings");
         egui::Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -649,6 +778,26 @@ impl App {
                         .err()
                         .map(|e| format!("Couldn't change the login entry: {e}"));
                     self.autostart = autostart::enabled();
+                }
+                let was = graph.is_some_and(|g| g.default_source == NODE);
+                let mut default = was;
+                let usable = graph.is_some() && (!was || !self.settings.device.is_empty());
+                let toggle = egui::Checkbox::new(&mut default, "Use as default microphone");
+                let hint = "Apps that follow the system default use Cardioid. Turning it off goes back to your mic.";
+                if ui.add_enabled(usable, toggle).on_hover_text(hint).changed() {
+                    let source = if default { NODE } else { &self.settings.device };
+                    match pw::set_default_source(source) {
+                        // Shown at once, the next look at PipeWire is 2 s away.
+                        Ok(()) => {
+                            if let Some(g) = self.graph.lock().expect("graph lock").as_mut() {
+                                g.default_source = source.into();
+                            }
+                        }
+                        Err(e) => {
+                            self.problem =
+                                Some(format!("Couldn't change the default microphone: {e}"));
+                        }
+                    }
                 }
                 ui.separator();
                 row(ui, |ui| {
@@ -714,7 +863,7 @@ impl App {
             Vec2::splat(24.0),
         );
         let toggle = ui.interact(power, id.with("power"), Sense::click());
-        let installed = self.installed[i];
+        let installed = self.installed()[i];
         if toggle.clicked() && installed {
             self.settings.on[i] = !self.settings.on[i];
         }
@@ -806,6 +955,7 @@ impl App {
     fn summary(&self, stage: usize) -> String {
         let s = &self.settings;
         match stage {
+            NOISE if s.deep_filter => "DeepFilterNet".into(),
             NOISE => format_value(Unit::Percent, s.get("nr.vad")),
             FILTER => format_value(Unit::Hz, s.get("hp.freq")),
             GATE => format_value(Unit::Db, s.get("gate.threshold")),
@@ -822,12 +972,31 @@ impl App {
     fn controls(&mut self, ui: &mut Ui) {
         let stage = self.selected;
         ui.label(RichText::new(chain::STAGES[stage]).font(medium(20.0)));
-        ui.label(RichText::new(BLURBS[stage]).color(pal().muted));
-        if !self.installed[stage] {
-            let hint = format!(
-                "This stage is skipped because its plugin isn't installed. Install {}, then quit and reopen Cardioid.",
+        let deep_filter = stage == NOISE && self.settings.deep_filter;
+        ui.label(
+            RichText::new(if deep_filter {
+                DEEP_FILTER_BLURB
+            } else {
+                BLURBS[stage]
+            })
+            .color(pal().muted),
+        );
+        if stage == NOISE {
+            self.engine_choice(ui);
+        }
+        if !self.installed()[stage] {
+            let package = if deep_filter {
+                DEEP_FILTER
+            } else {
                 PACKAGES[stage]
-            );
+            };
+            let hint = if stage != NOISE && !self.plugins.lv2_host {
+                "This stage is skipped because PipeWire here can't run LV2 plugins. The README lists the package that adds it. Ubuntu 24.04 and Linux Mint 22 don't have one.".to_string()
+            } else {
+                format!(
+                    "This stage is skipped because its plugin isn't installed. Install {package}, then quit and reopen Cardioid."
+                )
+            };
             ui.label(RichText::new(hint).color(pal().warn));
             return;
         }
@@ -838,7 +1007,7 @@ impl App {
         }
         let knobs: Vec<&Param> = chain::PARAMS
             .iter()
-            .filter(|p| p.stage == stage && p.unit != Unit::Choice)
+            .filter(|p| p.stage == stage && p.unit != Unit::Choice && self.settings.uses(p))
             .collect();
         for row_of_knobs in knobs.chunks(4) {
             ui.horizontal(|ui| {
@@ -851,7 +1020,7 @@ impl App {
                         knob(ui, pal().caps[stage], p.label, spec, &mut value)
                     });
                     if changed.inner {
-                        self.settings.values.insert(p.key.into(), value);
+                        self.settings.set(p.key, value);
                     }
                 }
             });
@@ -865,9 +1034,157 @@ impl App {
                 ui.label(RichText::new(p.label).color(pal().muted));
                 let mut current = self.settings.get(p.key);
                 if segmented(ui, pal().caps[stage], p.choices, &mut current) {
-                    self.settings.values.insert(p.key.into(), current);
+                    self.settings.set(p.key, current);
                 }
             });
+        }
+    }
+
+    fn engine_choice(&mut self, ui: &mut Ui) {
+        row(ui, |ui| {
+            ui.label(RichText::new("Engine").color(pal().muted));
+            // Without the plugin there is nothing to switch to, only back.
+            let usable = self.plugins.deep_filter.is_some() || self.settings.deep_filter;
+            let engines = [("RNNoise", false), ("DeepFilterNet", true)];
+            let choice = ui.add_enabled_ui(usable, |ui| {
+                segmented(
+                    ui,
+                    pal().caps[NOISE],
+                    &engines,
+                    &mut self.settings.deep_filter,
+                );
+            });
+            choice.response.on_hover_text(if usable {
+                "Switching restarts the filters, so apps lose Cardioid for a moment."
+            } else {
+                "DeepFilterNet isn't installed. The README says where to get it."
+            });
+        });
+    }
+
+    /// Four sliders, each tied to one control of the full view.
+    fn simple_controls(&mut self, ui: &mut Ui) {
+        let installed = self.installed();
+        let deep_filter = self.settings.deep_filter;
+        let noise = if deep_filter { "df.limit" } else { "nr.vad" };
+        let tone = |kind| move |s: &Settings| s.tone_band(kind).map(|i| s.eq[i].gain);
+        let set_tone = |kind, freq| {
+            move |s: &mut Settings, gain: f32| {
+                let Some(i) = s.tone_band(kind) else { return };
+                if s.eq[i].kind == kind {
+                    s.eq[i].gain = gain;
+                } else {
+                    s.eq[i] = Band {
+                        kind,
+                        freq,
+                        gain,
+                        q: 0.7,
+                    };
+                }
+            }
+        };
+        let s = &mut self.settings;
+        let limits = |key| (chain::param(key).min, chain::param(key).max);
+        let eq = (-EQ_RANGE, EQ_RANGE);
+        macro_slider(
+            ui,
+            s,
+            (NOISE, installed[NOISE]),
+            ("Noise removal", "Fans, keyboards and room noise"),
+            limits(noise),
+            |s| Some(s.get(noise)),
+            |s, v| s.set(noise, v),
+        );
+        macro_slider(
+            ui,
+            s,
+            (EQ, installed[EQ]),
+            ("Warmth", "More or less low end"),
+            eq,
+            tone(LOW_SHELF),
+            set_tone(LOW_SHELF, 160.0),
+        );
+        macro_slider(
+            ui,
+            s,
+            (EQ, installed[EQ]),
+            ("Clarity", "More or less brightness"),
+            eq,
+            tone(HIGH_SHELF),
+            set_tone(HIGH_SHELF, 5000.0),
+        );
+        macro_slider(
+            ui,
+            s,
+            (COMPRESSOR, installed[COMPRESSOR]),
+            ("Loudness", "How loud apps hear you"),
+            limits("comp.makeup"),
+            |s| Some(s.get("comp.makeup")),
+            |s, v| s.set("comp.makeup", v),
+        );
+    }
+
+    fn setup_panel(&mut self, ui: &mut Ui) {
+        let Some(step) = &self.setup else { return };
+        let (title, text, progress) = match step {
+            SetupStep::Quiet(heard) => (
+                "Stay quiet",
+                "Cardioid is listening to your room. Leave fans and anything else that usually runs switched on.".to_string(),
+                Some(heard.len() as f32 / setup::BLOCKS_PER_SECOND / setup::QUIET_SECONDS),
+            ),
+            SetupStep::Talk(_, heard) => (
+                "Now talk",
+                "Speak the way you do in a call or a stream, from your usual distance. Anything will do, like what you did today.".to_string(),
+                Some(heard.len() as f32 / setup::BLOCKS_PER_SECOND / setup::TALK_SECONDS),
+            ),
+            SetupStep::Done(Ok(advice)) => {
+                let s = &self.settings;
+                let text = format!(
+                    "Input gain is {} and the gate opens at {}. Record a test below to hear the result. Undo brings back what you had.",
+                    format_value(Unit::Db, s.input_gain),
+                    format_value(Unit::Db, s.get("gate.threshold")),
+                );
+                ("Your mic is set up", advice.map_or(text.clone(), |a| format!("{text}\n\n{a}")), None)
+            }
+            SetupStep::Done(Err(problem)) => ("Nothing was changed", problem.to_string(), None),
+        };
+        let failed = matches!(step, SetupStep::Done(Err(_)));
+        ui.label(RichText::new(title).font(medium(20.0)));
+        ui.label(RichText::new(text).color(pal().muted));
+        ui.add_space(10.0);
+        if let Some(progress) = progress {
+            ui.add(egui::ProgressBar::new(progress).fill(pal().caps[GATE]));
+            ui.add_space(10.0);
+        }
+        ui.horizontal(|ui| {
+            if failed && ui.button("Try again").clicked() {
+                self.setup = Some(SetupStep::Quiet(Vec::new()));
+            }
+            let close = if progress.is_some() {
+                "Cancel"
+            } else {
+                "Close"
+            };
+            if ui.button(close).clicked() {
+                self.setup = None;
+            }
+        });
+    }
+
+    fn draw_spectrum(&mut self, painter: &egui::Painter, plot: Rect) {
+        let samples = self.output.as_ref().map(Meter::recent).unwrap_or_default();
+        if samples.len() == pw::RECENT {
+            let now = spectrum::levels(&samples, chain::SAMPLE_RATE);
+            for (shown, level) in self.spectrum.iter_mut().zip(now) {
+                *shown = level.max(*shown + (level - *shown) * 0.2);
+            }
+        }
+        let width = plot.width() / spectrum::BINS as f32;
+        for (i, level) in self.spectrum.iter().enumerate() {
+            let height = (1.0 - level / spectrum::FLOOR_DB).clamp(0.0, 1.0) * plot.height();
+            let corner = pos2(plot.min.x + i as f32 * width, plot.max.y - height);
+            let bar = Rect::from_min_size(corner, vec2(width - 1.0, height));
+            painter.rect_filled(bar, CornerRadius::ZERO, pal().raised);
         }
     }
 
@@ -920,9 +1237,16 @@ impl App {
         ui.allocate_rect(rect, Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(8), pal().panel);
+        let plot = Rect::from_min_max(rect.min + vec2(44.0, 16.0), rect.max - vec2(16.0, 30.0));
+        if self.settings.simple || self.setup.is_some() {
+            history(&painter, plot, pal().caps[NOISE], &self.levels.history);
+            return;
+        }
+        if matches!(self.selected, FILTER | EQ) {
+            self.draw_spectrum(&painter, plot);
+        }
         let cap = pal().caps[self.selected];
         let s = &self.settings;
-        let plot = Rect::from_min_max(rect.min + vec2(44.0, 16.0), rect.max - vec2(16.0, 30.0));
         let level = self.levels.input + s.input_gain;
         match self.selected {
             FILTER => {
@@ -1032,9 +1356,55 @@ fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), add);
 }
 
-fn restart_if_dead(meter: &mut Option<Meter>, target: &str) {
+fn restart_if_dead(meter: &mut Option<Meter>, target: &str, channel: Channel) {
     if !meter.as_mut().is_some_and(Meter::alive) && !target.is_empty() {
-        *meter = Meter::start(target).ok();
+        *meter = Meter::start(target, channel).ok();
+    }
+}
+
+/// A slider of the simple view. `get` is `None` when there's nothing it could
+/// change, and moving it turns its stage on.
+fn macro_slider(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    (stage, installed): (usize, bool),
+    (name, hint): (&str, &str),
+    (min, max): (f32, f32),
+    get: impl Fn(&Settings) -> Option<f32>,
+    set: impl Fn(&mut Settings, f32),
+) {
+    let value = get(settings).filter(|_| installed);
+    ui.add_space(8.0);
+    let label = ui
+        .horizontal(|ui| {
+            let label = ui.label(RichText::new(name).font(medium(15.0)));
+            let note = if !installed {
+                "Not installed"
+            } else if value.is_none() {
+                "All equalizer bands are in use"
+            } else if !settings.on[stage] {
+                "Off. Move it to turn it on."
+            } else {
+                hint
+            };
+            ui.label(RichText::new(note).color(pal().muted));
+            label
+        })
+        .inner;
+    let before = (value.unwrap_or(min) - min) / (max - min) * 100.0;
+    let mut t = before;
+    ui.spacing_mut().slider_width = 330.0;
+    let slider = egui::Slider::new(&mut t, 0.0..=100.0)
+        .suffix(" %")
+        // Formatted here instead of with `fixed_decimals`, which also rounds
+        // the value and so would change the settings just by being drawn.
+        .custom_formatter(|v, _| format!("{v:.0}"));
+    let response = ui
+        .add_enabled(value.is_some(), slider)
+        .labelled_by(label.id);
+    if response.changed() {
+        set(settings, min + (max - min) * t / 100.0);
+        settings.on[stage] = true;
     }
 }
 
@@ -1088,6 +1458,23 @@ impl App {
                     }
                 }
             }
+            if let Some(child) = &mut self.monitor
+                && !matches!(child.try_wait(), Ok(None))
+            {
+                self.monitor = None;
+            }
+            let was = self.monitor.is_some();
+            let mut hear = was;
+            switch(ui, "Hear myself", pal().warn, &mut hear);
+            if hear != was {
+                self.stop_monitor();
+                if hear {
+                    match pw::monitor() {
+                        Ok(child) => self.monitor = Some(child),
+                        Err(e) => self.problem = Some(format!("Can't play your mic back: {e}")),
+                    }
+                }
+            }
             ui.add_space(6.0);
             let (message, color, progress) = self.test_status();
             let (rect, _) =
@@ -1125,12 +1512,19 @@ impl App {
         match action {
             Some(Action::Record) => {
                 let device = self.settings.device.clone();
-                self.test.record(&device);
+                self.test.record(&device, self.settings.channel);
             }
             Some(Action::StopRecording) => self.test.finish_recording(),
             Some(Action::Play(take)) => self.test.play(take),
             Some(Action::StopPlayback) => self.test.stop_playback(),
             None => {}
+        }
+    }
+
+    fn stop_monitor(&mut self) {
+        if let Some(mut child) = self.monitor.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -1154,6 +1548,11 @@ impl App {
                     Some(elapsed / length),
                 )
             }
+            TestState::Idle if self.monitor.is_some() => (
+                "You hear what apps hear. Use headphones, speakers will howl.".into(),
+                pal().warn,
+                None,
+            ),
             TestState::Idle => match (self.test.error, self.test.length) {
                 (Some(error), _) => (error.into(), pal().warn, None),
                 (None, Some(_)) => (
@@ -1192,8 +1591,10 @@ impl eframe::App for App {
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.header(ui);
-                ui.add_space(4.0);
-                self.strip(ui);
+                if !self.settings.simple {
+                    ui.add_space(4.0);
+                    self.strip(ui);
+                }
             });
         egui::Panel::bottom("test")
             .frame(
@@ -1224,7 +1625,15 @@ impl eframe::App for App {
                 let split = area.min.x + 432.0;
                 let left = Rect::from_min_max(area.min, pos2(split, area.max.y));
                 let right = Rect::from_min_max(pos2(split + 16.0, area.min.y), area.max);
-                ui.scope_builder(UiBuilder::new().max_rect(left), |ui| self.controls(ui));
+                ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+                    if self.setup.is_some() {
+                        self.setup_panel(ui);
+                    } else if self.settings.simple {
+                        self.simple_controls(ui);
+                    } else {
+                        self.controls(ui);
+                    }
+                });
                 self.display(ui, right);
             });
         if self.settings != self.sent {
@@ -1239,6 +1648,7 @@ impl eframe::App for App {
         if let Err(e) = self.settings.save() {
             eprintln!("save settings: {e}");
         }
+        self.stop_monitor();
         self.test.finish_recording();
         self.test.stop_playback();
         for take in [Take::Filtered, Take::Original] {
@@ -1292,11 +1702,13 @@ impl Spec {
 fn format_value(unit: Unit, v: f32) -> String {
     match unit {
         Unit::Db => format!("{v:.1} dB"),
+        Unit::PlainDb => format!("{v:.0} dB"),
         Unit::Ms if v >= 100.0 => format!("{v:.0} ms"),
         Unit::Ms => format!("{v:.1} ms"),
         Unit::Hz if v >= 1000.0 => format!("{:.2} kHz", v / 1000.0),
         Unit::Hz => format!("{v:.0} Hz"),
         Unit::Ratio => format!("{v:.1}:1"),
+        Unit::Plain if v < 0.1 => format!("{v:.3}"),
         Unit::Plain => format!("{v:.2}"),
         Unit::Percent => format!("{v:.0} %"),
         Unit::Choice => String::new(),
@@ -1903,13 +2315,15 @@ mod tests {
         let start = Instant::now();
         let mut levels = Levels::new(start);
         for ms in 1..=1000 {
-            levels.advance(start + Duration::from_millis(ms), || (0.5, 0.5));
+            levels.heard = (0.5, 0.5);
+            levels.advance(start + Duration::from_millis(ms));
         }
         let fast = levels.history.len();
 
         let mut levels = Levels::new(start);
         for frame in 1..=10 {
-            levels.advance(start + Duration::from_millis(frame * 100), || (0.5, 0.5));
+            levels.heard = (0.5, 0.5);
+            levels.advance(start + Duration::from_millis(frame * 100));
         }
         assert_eq!(fast, levels.history.len());
         assert_eq!(fast, 30);
@@ -1920,11 +2334,10 @@ mod tests {
         let start = Instant::now();
         let fall = |frame_ms: u64| {
             let mut levels = Levels::new(start);
-            levels.advance(start + LEVEL_STEP, || (1.0, 1.0));
+            levels.heard = (1.0, 1.0);
+            levels.advance(start + LEVEL_STEP);
             for ms in (frame_ms..=330).step_by(frame_ms as usize) {
-                levels.advance(start + LEVEL_STEP + Duration::from_millis(ms), || {
-                    (0.0, 0.0)
-                });
+                levels.advance(start + LEVEL_STEP + Duration::from_millis(ms));
             }
             levels.input
         };
@@ -1935,11 +2348,14 @@ mod tests {
     fn silence_warning_needs_two_seconds_of_exact_zero() {
         let start = Instant::now();
         let mut levels = Levels::new(start);
-        levels.advance(start + Duration::from_millis(1000), || (0.0, 0.0));
+        levels.heard = (0.0, 0.0);
+        levels.advance(start + Duration::from_millis(1000));
         assert!(!levels.mic_is_silent());
-        levels.advance(start + Duration::from_millis(2100), || (0.0, 0.0));
+        levels.heard = (0.0, 0.0);
+        levels.advance(start + Duration::from_millis(2100));
         assert!(levels.mic_is_silent());
-        levels.advance(start + Duration::from_millis(2200), || (0.0001, 0.0));
+        levels.heard = (0.0001, 0.0);
+        levels.advance(start + Duration::from_millis(2200));
         assert!(!levels.mic_is_silent());
     }
 

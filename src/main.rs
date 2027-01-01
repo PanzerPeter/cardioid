@@ -11,6 +11,8 @@ mod autostart;
 mod chain;
 mod plugins;
 mod pw;
+mod setup;
+mod spectrum;
 mod theme;
 mod ui;
 
@@ -30,18 +32,26 @@ Usage: cardioid [option]
   (no option)      open the window, starting the filters if needed
   --background     start the filters only (used at login)
   --toggle-mute    mute or unmute the virtual microphone
+  --mute           mute it
+  --unmute         unmute it
   --toggle-bypass  turn all filters off or back on
+  --preset NAME    switch to a preset
+  --list-presets   print the preset names
   --quit           stop the filters and close Cardioid
   --version        print the version
   --help           print this help
 
-Bind the toggle commands to keys in your desktop's shortcut settings.";
+Bind these commands to keys in your desktop's shortcut settings.";
 
 enum Cmd {
     Show,
     Quit,
-    ToggleMute,
+    /// `None` toggles.
+    Mute(Option<bool>),
     ToggleBypass,
+    Preset(String),
+    /// Starts the filters again, for changes that need a new chain.
+    Restart,
     /// The window wrote new settings.
     Saved,
     WindowClosed,
@@ -52,10 +62,13 @@ impl Cmd {
         Some(match request {
             "show" => Cmd::Show,
             "quit" => Cmd::Quit,
-            "mute" => Cmd::ToggleMute,
+            "mute" => Cmd::Mute(None),
+            "mute on" => Cmd::Mute(Some(true)),
+            "mute off" => Cmd::Mute(Some(false)),
+            "restart" => Cmd::Restart,
             "bypass" => Cmd::ToggleBypass,
             "saved" => Cmd::Saved,
-            _ => return None,
+            _ => Cmd::Preset(request.strip_prefix("preset ")?.into()),
         })
     }
 }
@@ -64,6 +77,23 @@ struct Tray {
     tx: Sender<Cmd>,
     muted: bool,
     bypass: bool,
+    presets: Vec<String>,
+    /// Index of the preset in use, or past the end when it's none of them.
+    preset: usize,
+}
+
+impl Tray {
+    fn update(&mut self, settings: &Settings) {
+        let presets = chain::all_presets();
+        let sound = settings.preset();
+        self.muted = settings.muted;
+        self.bypass = settings.bypass;
+        self.preset = presets
+            .iter()
+            .position(|(_, preset)| *preset == sound)
+            .unwrap_or(presets.len());
+        self.presets = presets.into_iter().map(|(name, _)| name).collect();
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -97,10 +127,10 @@ impl ksni::Tray for Tray {
         let _ = self.tx.send(Cmd::Show);
     }
     fn secondary_activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
-        let _ = self.tx.send(Cmd::ToggleMute);
+        let _ = self.tx.send(Cmd::Mute(None));
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::{CheckmarkItem, StandardItem};
+        use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, Submenu};
         vec![
             StandardItem {
                 label: "Open Cardioid".into(),
@@ -112,7 +142,7 @@ impl ksni::Tray for Tray {
             CheckmarkItem {
                 label: "Mute".into(),
                 checked: self.muted,
-                activate: Box::new(|t: &mut Self, _| drop(t.tx.send(Cmd::ToggleMute))),
+                activate: Box::new(|t: &mut Self, _| drop(t.tx.send(Cmd::Mute(None)))),
                 ..Default::default()
             }
             .into(),
@@ -120,6 +150,31 @@ impl ksni::Tray for Tray {
                 label: "Bypass all filters".into(),
                 checked: self.bypass,
                 activate: Box::new(|t: &mut Self, _| drop(t.tx.send(Cmd::ToggleBypass))),
+                ..Default::default()
+            }
+            .into(),
+            Submenu {
+                label: "Preset".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: self.preset,
+                        select: Box::new(|t: &mut Self, i, _| {
+                            if let Some(name) = t.presets.get(i) {
+                                let _ = t.tx.send(Cmd::Preset(name.clone()));
+                            }
+                        }),
+                        options: self
+                            .presets
+                            .iter()
+                            .map(|name| RadioItem {
+                                // A single underscore marks a shortcut key.
+                                label: name.replace('_', "__"),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             }
             .into(),
@@ -134,8 +189,8 @@ impl ksni::Tray for Tray {
     }
 }
 
-fn start_filters(conf_path: &Path) -> std::io::Result<Child> {
-    let conf = chain::conf(&Settings::load(), &plugins::detect());
+fn start_filters(conf_path: &Path, can_pin: bool) -> std::io::Result<Child> {
+    let conf = chain::conf(&Settings::load(), &plugins::detect(), can_pin);
     fs::write(conf_path, conf)?;
     let log = File::create(pw::chain_log())?;
     pw::spawn_tied(
@@ -148,14 +203,23 @@ fn start_filters(conf_path: &Path) -> std::io::Result<Child> {
     )
 }
 
-fn run_filters(conf_path: &Path) {
-    loop {
-        match start_filters(conf_path) {
-            Ok(mut child) => drop(child.wait()),
+/// Keeps the filters running. A message on `restart` starts them again.
+fn run_filters(conf_path: &Path, can_pin: bool, restart: &Receiver<()>) {
+    'start: loop {
+        match start_filters(conf_path, can_pin) {
+            Ok(mut child) => {
+                while matches!(child.try_wait(), Ok(None)) {
+                    if restart.recv_timeout(Duration::from_millis(500)).is_ok() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        continue 'start;
+                    }
+                }
+            }
             Err(e) => eprintln!("filters: {e}"),
         }
         // Reached when PipeWire restarts or the chain fails to load.
-        thread::sleep(Duration::from_secs(2));
+        let _ = restart.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -182,19 +246,24 @@ fn open_window(tx: Sender<Cmd>) -> Option<ChildStdin> {
 
 /// Applied here even when the window is open: a minimised window draws no
 /// frames, so it only gets told and catches up when it's visible again.
-fn toggle(window: &mut Option<ChildStdin>, name: &str, flag: fn(&mut Settings) -> &mut bool) {
+fn change(window: &mut Option<ChildStdin>, edit: impl FnOnce(&mut Settings) -> String) {
     let mut settings = Settings::load();
     let old = settings.ports();
-    let value = flag(&mut settings);
-    *value = !*value;
-    let value = *value;
+    let message = edit(&mut settings);
     pw::set_ports(&settings.changed_ports(&old));
     if let Err(e) = settings.save() {
         eprintln!("save settings: {e}");
     }
     if let Some(pipe) = window {
-        let _ = writeln!(pipe, "{name} {value}");
+        let _ = writeln!(pipe, "{message}");
     }
+}
+
+fn find_preset(name: &str) -> Option<chain::Preset> {
+    let mut presets = chain::all_presets().into_iter();
+    presets
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, preset)| preset)
 }
 
 /// Lets an open window save its settings and delete its test recordings.
@@ -240,7 +309,19 @@ fn service(show: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let conf_path = dir.join("chain.conf");
-    thread::spawn(move || run_filters(&conf_path));
+    let can_pin = pw::can_pin();
+    let (restart, restart_rx) = mpsc::channel();
+    thread::spawn(move || run_filters(&conf_path, can_pin, &restart_rx));
+    if !can_pin {
+        // shortcut: polls twice a second, follow `pw-link -m` if that shows up
+        // in power use. Only for WirePlumber 0.4.
+        thread::spawn(|| {
+            loop {
+                pw::link_mic(&Settings::load().device);
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
 
     let (tx, rx) = mpsc::channel();
     let socket_tx = tx.clone();
@@ -255,11 +336,14 @@ fn service(show: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let tray = Tray {
+    let mut tray = Tray {
         tx: tx.clone(),
-        muted: settings.muted,
-        bypass: settings.bypass,
+        muted: false,
+        bypass: false,
+        presets: Vec::new(),
+        preset: 0,
     };
+    tray.update(&settings);
     // Without a tray the filters still run, and the window and `--quit` work.
     let tray = ksni::blocking::TrayMethods::assume_sni_available(tray, true)
         .spawn()
@@ -281,18 +365,35 @@ fn service(show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 continue;
             }
-            Cmd::ToggleMute => toggle(&mut window, "muted", |s| &mut s.muted),
-            Cmd::ToggleBypass => toggle(&mut window, "bypass", |s| &mut s.bypass),
+            Cmd::Mute(to) => change(&mut window, |s| {
+                s.muted = to.unwrap_or(!s.muted);
+                format!("muted {}", s.muted)
+            }),
+            Cmd::ToggleBypass => change(&mut window, |s| {
+                s.bypass = !s.bypass;
+                format!("bypass {}", s.bypass)
+            }),
+            Cmd::Preset(name) => {
+                let Some(preset) = find_preset(&name) else {
+                    eprintln!("no preset called {name}");
+                    continue;
+                };
+                change(&mut window, |s| {
+                    s.apply(&preset);
+                    format!("preset {name}")
+                });
+            }
+            Cmd::Restart => {
+                let _ = restart.send(());
+                continue;
+            }
             Cmd::Saved => {}
             Cmd::WindowClosed => window = None,
             Cmd::Quit => break,
         }
         if let Some(tray) = &tray {
             let settings = Settings::load();
-            tray.update(|t| {
-                t.muted = settings.muted;
-                t.bypass = settings.bypass;
-            });
+            tray.update(|t| t.update(&settings));
         }
     }
     close_window(window, &rx);
@@ -300,7 +401,7 @@ fn service(show: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let request = |request| {
+    let request = |request: &str| {
         pw::tell_service(request).map_err(|_| "Cardioid isn't running. Start it first.".into())
     };
     match env::args().nth(1).as_deref() {
@@ -308,7 +409,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--background") => service(false),
         Some("--window") => Ok(ui::run()?),
         Some("--toggle-mute") => request("mute"),
+        Some("--mute") => request("mute on"),
+        Some("--unmute") => request("mute off"),
         Some("--toggle-bypass") => request("bypass"),
+        Some("--preset") => {
+            let name = env::args().nth(2).unwrap_or_default();
+            if find_preset(&name).is_none() {
+                return Err(
+                    format!("no preset called \"{name}\", see cardioid --list-presets").into(),
+                );
+            }
+            request(&format!("preset {name}"))
+        }
+        Some("--list-presets") => {
+            for (name, _) in chain::all_presets() {
+                println!("{name}");
+            }
+            Ok(())
+        }
         Some("--quit") => request("quit"),
         Some("--version") => {
             println!("cardioid {}", env!("CARGO_PKG_VERSION"));

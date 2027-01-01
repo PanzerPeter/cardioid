@@ -11,6 +11,8 @@ pub const NODE: &str = "cardioid";
 pub const CAPTURE: &str = "cardioid_capture";
 pub const SAMPLE_RATE: f32 = 48000.0;
 pub const INPUT_GAIN: f32 = 20.0;
+/// Only lowers: the limiter already peaks at 0 dB, so more would clip.
+pub const OUTPUT_GAIN: (f32, f32) = (-24.0, 0.0);
 pub const EQ_GAIN: f32 = 12.0;
 pub const EQ_FREQ: (f32, f32) = (20.0, 20000.0);
 pub const EQ_Q: (f32, f32) = (0.2, 10.0);
@@ -36,6 +38,8 @@ pub const STAGES: [&str; 7] = [
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Unit {
     Db,
+    /// dB for a plugin that takes dB instead of a linear gain.
+    PlainDb,
     Ms,
     Hz,
     Ratio,
@@ -107,6 +111,8 @@ pub const PARAMS: &[Param] = &[
     knob(NOISE, "nr.vad", "Voice threshold", Unit::Percent, (0.0, 99.0), 65.0, "nr:VAD Threshold (%)"),
     knob(NOISE, "nr.grace", "Speech hold", Unit::Ms, (0.0, 1000.0), 200.0, "nr:VAD Grace Period (ms)"),
     knob(NOISE, "nr.retro", "Keep word starts", Unit::Ms, (0.0, 200.0), 0.0, "nr:Retroactive VAD Grace (ms)"),
+    knob(NOISE, "df.limit", "Most removed", Unit::PlainDb, (0.0, 100.0), 100.0, "df:Attenuation Limit (dB)"),
+    knob(NOISE, "df.post", "Extra cleaning", Unit::Plain, (0.0, 0.05), 0.0, "df:Post Filter Beta"),
     knob(FILTER, "hp.freq", "Cutoff", Unit::Hz, (20.0, 500.0), 90.0, "hp:f"),
     choice(FILTER, "hp.slope", "Slope", 1.0, "hp:s", &[("12 dB", 0.0), ("24 dB", 1.0), ("36 dB", 2.0), ("48 dB", 3.0)]),
     knob(GATE, "gate.threshold", "Threshold", Unit::Db, (-80.0, 0.0), -50.0, "gate:gt"),
@@ -146,8 +152,8 @@ const FIXED: &[(&str, f32)] = &[
 pub const BAND_KINDS: &[(&str, u8)] =
     &[("Off", 0), ("Bell", 1), ("Low shelf", 5), ("High shelf", 3)];
 const BELL: u8 = 1;
-const LOW_SHELF: u8 = 5;
-const HIGH_SHELF: u8 = 3;
+pub const LOW_SHELF: u8 = 5;
+pub const HIGH_SHELF: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Band {
@@ -184,6 +190,35 @@ pub const PRESET_EQ: [Band; 8] = [
     OFF_BAND,
 ];
 
+/// Which inputs of a stereo mic or audio interface to use.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Channel {
+    #[default]
+    Mix,
+    First,
+    Second,
+}
+
+impl Channel {
+    /// Mixer gains for the two inputs. A mono mic arrives on both of them.
+    fn gains(self) -> [f32; 2] {
+        match self {
+            Channel::Mix => [0.5, 0.5],
+            Channel::First => [1.0, 0.0],
+            Channel::Second => [0.0, 1.0],
+        }
+    }
+}
+
+/// What is remembered for a mic while another one is in use.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct MicSetup {
+    input_gain: f32,
+    output_gain: f32,
+    channel: Channel,
+    sound: Preset,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -193,6 +228,16 @@ pub struct Settings {
     pub light: bool,
     pub zoom: f32,
     pub input_gain: f32,
+    pub output_gain: f32,
+    pub channel: Channel,
+    /// DeepFilterNet instead of RNNoise.
+    pub deep_filter: bool,
+    /// The window with a few sliders. Off for settings saved before it
+    /// existed, so an update doesn't hide the controls someone is used to.
+    #[serde(default)]
+    pub simple: bool,
+    /// Setups of the mics that aren't in use, by node name.
+    pub mics: BTreeMap<String, MicSetup>,
     pub on: [bool; 7],
     pub values: BTreeMap<String, f32>,
     pub eq: [Band; 8],
@@ -207,6 +252,11 @@ impl Default for Settings {
             light: false,
             zoom: 1.0,
             input_gain: 0.0,
+            output_gain: -1.0,
+            channel: Channel::Mix,
+            deep_filter: false,
+            simple: true,
+            mics: BTreeMap::new(),
             on: [true; 7],
             values: BTreeMap::new(),
             eq: PRESET_EQ,
@@ -216,7 +266,7 @@ impl Default for Settings {
 
 /// The part of the settings that shapes the sound. The mic, its gain and the
 /// window preferences stay as they are when a preset is applied.
-#[derive(Clone, PartialEq, Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Preset {
     pub on: [bool; 7],
     pub values: BTreeMap<String, f32>,
@@ -281,6 +331,12 @@ pub fn builtin_presets() -> Vec<(String, Preset)> {
         .collect()
 }
 
+pub fn all_presets() -> Vec<(String, Preset)> {
+    let mut presets = builtin_presets();
+    presets.extend(saved_presets(&presets_dir()));
+    presets
+}
+
 /// A preset name is also its file name.
 pub fn valid_preset_name(name: &str) -> bool {
     !name.is_empty()
@@ -341,6 +397,10 @@ impl Settings {
         self.values.get(key).copied().unwrap_or(param(key).preset)
     }
 
+    pub fn set(&mut self, key: &str, value: f32) {
+        self.values.insert(key.into(), value);
+    }
+
     pub fn preset(&self) -> Preset {
         Preset {
             on: self.on,
@@ -358,8 +418,64 @@ impl Settings {
         self.eq = preset.eq;
     }
 
+    /// Whether a control belongs to the noise engine in use, or to another stage.
+    pub fn uses(&self, p: &Param) -> bool {
+        p.stage != NOISE || p.key.starts_with("df.") == self.deep_filter
+    }
+
+    /// Keeps the current mic's setup and brings back the new one's. A mic seen
+    /// for the first time keeps the filters, but not a gain meant for another.
+    pub fn switch_device(&mut self, device: &str) {
+        if self.device == device {
+            return;
+        }
+        if !self.device.is_empty() {
+            let setup = MicSetup {
+                input_gain: self.input_gain,
+                output_gain: self.output_gain,
+                channel: self.channel,
+                sound: self.preset(),
+            };
+            self.mics.insert(std::mem::take(&mut self.device), setup);
+        }
+        self.device = device.into();
+        match self.mics.remove(device) {
+            Some(setup) => self.restore(setup),
+            None => {
+                self.input_gain = 0.0;
+                self.channel = Channel::Mix;
+            }
+        }
+    }
+
+    fn restore(&mut self, setup: MicSetup) {
+        self.input_gain = setup.input_gain;
+        self.output_gain = setup.output_gain;
+        self.channel = setup.channel;
+        self.apply(&setup.sound);
+    }
+
+    /// The equalizer band behind a tone slider: the first one of that shape,
+    /// or an unused one that can become it.
+    pub fn tone_band(&self, kind: u8) -> Option<usize> {
+        let find = |kind| self.eq.iter().position(|b| b.kind == kind);
+        find(kind).or_else(|| self.eq.iter().rposition(|b| b.kind == 0))
+    }
+
     /// Files can be edited or shared, so nothing out of range may reach a plugin.
     fn checked(mut self) -> Self {
+        for setup in self.mics.values_mut() {
+            let mut mic = Settings::default();
+            mic.restore(setup.clone());
+            let mic = mic.checked();
+            *setup = MicSetup {
+                input_gain: mic.input_gain,
+                output_gain: mic.output_gain,
+                channel: mic.channel,
+                sound: mic.preset(),
+            };
+        }
+        self.output_gain = self.output_gain.clamp(OUTPUT_GAIN.0, OUTPUT_GAIN.1);
         self.input_gain = self.input_gain.clamp(-INPUT_GAIN, INPUT_GAIN);
         self.zoom = self.zoom.clamp(ZOOM.0, ZOOM.1);
         self.values.retain(|key, value| {
@@ -403,14 +519,23 @@ impl Settings {
             ports.insert(format!("eq:g_{i}"), db_to_gain(b.gain));
             ports.insert(format!("eq:q_{i}"), b.q);
         }
-        let gain = if self.muted {
+        let gain = db_to_gain(self.input_gain);
+        for (i, share) in self.channel.gains().into_iter().enumerate() {
+            ports.insert(format!("mix:Gain {}", i + 1), gain * share);
+        }
+        // Muted at the end, so nothing still inside a filter gets out.
+        let level = if self.muted {
             0.0
         } else {
-            db_to_gain(self.input_gain)
+            db_to_gain(self.output_gain)
         };
-        ports.insert("mix:Gain 1".into(), gain);
+        ports.insert("out:Gain 1".into(), level);
         let enabled = |stage| if self.active(stage) { 1.0 } else { 0.0 };
         ports.insert("nr:Dry Mix".into(), 1.0 - enabled(NOISE));
+        if !self.active(NOISE) {
+            // DeepFilterNet has no bypass, but may be told to remove nothing.
+            ports.insert(param("df.limit").port.into(), 0.0);
+        }
         ports.insert("hp:enabled".into(), enabled(FILTER));
         ports.insert("gate:enabled".into(), enabled(GATE));
         ports.insert("comp:enabled".into(), enabled(COMPRESSOR));
@@ -463,50 +588,48 @@ fn settings_path() -> PathBuf {
     config_home().join("cardioid/settings.json")
 }
 
-#[derive(Clone, Copy)]
-pub enum Plugin {
-    Rnnoise,
-    Lv2(&'static str),
-}
-
+/// An LV2 plugin and the names of its audio ports.
 pub struct Node {
     name: &'static str,
-    pub plugin: Plugin,
+    pub uri: &'static str,
     input: &'static str,
     output: &'static str,
 }
 
-const fn lv2(
-    name: &'static str,
-    uri: &'static str,
-    input: &'static str,
-    output: &'static str,
-) -> Node {
+const fn lsp(name: &'static str, uri: &'static str) -> Node {
     Node {
         name,
-        plugin: Plugin::Lv2(uri),
-        input,
-        output,
+        uri,
+        input: "in",
+        output: "out",
     }
 }
 
-/// One plugin per stage, in stage order.
-#[rustfmt::skip]
-pub const NODES: [Node; 7] = [
-    Node { name: "nr", plugin: Plugin::Rnnoise, input: "Input", output: "Output" },
-    lv2("hp", "http://lsp-plug.in/plugins/lv2/filter_mono", "in", "out"),
-    lv2("gate", "http://lsp-plug.in/plugins/lv2/gate_mono", "in", "out"),
-    lv2("comp", "http://lsp-plug.in/plugins/lv2/compressor_mono", "in", "out"),
-    lv2("ds", "http://calf.sourceforge.net/plugins/Deesser", "in_l", "out_l"),
-    lv2("eq", "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono", "in", "out"),
-    lv2("lim", "http://lsp-plug.in/plugins/lv2/limiter_mono", "in", "out"),
+/// One plugin per stage after noise reduction, in stage order.
+pub const LV2: [Node; 6] = [
+    lsp("hp", "http://lsp-plug.in/plugins/lv2/filter_mono"),
+    lsp("gate", "http://lsp-plug.in/plugins/lv2/gate_mono"),
+    lsp("comp", "http://lsp-plug.in/plugins/lv2/compressor_mono"),
+    Node {
+        name: "ds",
+        uri: "http://calf.sourceforge.net/plugins/Deesser",
+        input: "in_l",
+        output: "out_l",
+    },
+    lsp(
+        "eq",
+        "http://lsp-plug.in/plugins/lv2/para_equalizer_x8_mono",
+    ),
+    lsp("lim", "http://lsp-plug.in/plugins/lv2/limiter_mono"),
 ];
 
-/// Config for `pipewire -c`, with only the installed plugins in the chain. The capture side is pinned to one device:
-/// `dont-fallback` + `linger` make it wait silently when the mic is gone, so
-/// it can never pick up another source or a desktop monitor. `passive` keeps
-/// the mic closed while no app is listening.
-pub fn conf(s: &Settings, plugins: &Plugins) -> String {
+/// Config for `pipewire -c`, with only the installed plugins in the chain. The
+/// capture side is pinned to one device: `dont-fallback` + `linger` make it wait
+/// silently when the mic is gone, so it can never pick up another source or a
+/// desktop monitor. A session manager that doesn't know those two (`pins` is
+/// false) is told not to connect it at all, and `pw::link_mic` does that.
+/// `passive` keeps the mic closed while no app is listening.
+pub fn conf(s: &Settings, plugins: &Plugins, pins: bool) -> String {
     let ports = s.ports();
     let node = |name: &str, plugin: &str| {
         let prefix = format!("{name}:");
@@ -519,22 +642,26 @@ pub fn conf(s: &Settings, plugins: &Plugins) -> String {
     let mut nodes = node("mix", "type = builtin label = mixer");
     let mut links = String::new();
     let mut last = "mix:Out".to_string();
-    for (n, _) in NODES.iter().zip(plugins.stages).filter(|(_, found)| *found) {
-        let plugin = match n.plugin {
-            Plugin::Rnnoise => {
-                let path = serde_json::to_string(&plugins.rnnoise.to_string_lossy())
-                    .expect("string serializes");
-                format!("type = ladspa plugin = {path} label = noise_suppressor_mono")
-            }
-            Plugin::Lv2(uri) => format!("type = lv2 plugin = \"{uri}\""),
+    let mut connect = |name: &str, plugin: &str, input: &str, output: &str| {
+        nodes += &node(name, plugin);
+        links += &format!("{{ output = \"{last}\" input = \"{name}:{input}\" }}\n");
+        last = format!("{name}:{output}");
+    };
+    if let Some(path) = plugins.noise(s.deep_filter) {
+        let (name, label, input, output) = if s.deep_filter {
+            ("df", "deep_filter_mono", "Audio In", "Audio Out")
+        } else {
+            ("nr", "noise_suppressor_mono", "Input", "Output")
         };
-        nodes += &node(n.name, &plugin);
-        links += &format!(
-            "{{ output = \"{last}\" input = \"{}:{}\" }}\n",
-            n.name, n.input
-        );
-        last = format!("{}:{}", n.name, n.output);
+        let path = serde_json::to_string(&path.to_string_lossy()).expect("string serializes");
+        let plugin = format!("type = ladspa plugin = {path} label = {label}");
+        connect(name, &plugin, input, output);
     }
+    for (n, _) in LV2.iter().zip(plugins.lv2).filter(|(_, found)| *found) {
+        let plugin = format!("type = lv2 plugin = \"{}\"", n.uri);
+        connect(n.name, &plugin, n.input, n.output);
+    }
+    connect("out", "type = builtin label = mixer", "In 1", "Out");
     let target = serde_json::to_string(&s.device).expect("string serializes");
     format!(
         r#"context.properties = {{ log.level = 2 }}
@@ -553,13 +680,14 @@ context.modules = [
 {nodes}    ]
     links = [
 {links}    ]
-    inputs = [ "mix:In 1" ]
+    inputs = [ "mix:In 1" "mix:In 2" ]
     outputs = [ "{last}" ]
   }}
   capture.props = {{
     node.name = "{CAPTURE}"
     node.passive = true
-    audio.position = [ MONO ]
+    audio.position = [ FL FR ]
+    node.autoconnect = {pins}
     target.object = {target}
     node.dont-fallback = true
     node.linger = true
@@ -659,8 +787,10 @@ mod tests {
 
     fn all_plugins() -> Plugins {
         Plugins {
-            stages: [true; 7],
-            rnnoise: "/lib/rnnoise.so".into(),
+            lv2: [true; 6],
+            lv2_host: true,
+            rnnoise: Some("/lib/rnnoise.so".into()),
+            deep_filter: Some("/lib/df.so".into()),
         }
     }
 
@@ -674,17 +804,83 @@ mod tests {
     #[test]
     fn missing_plugins_are_left_out_and_the_rest_stays_connected() {
         let mut plugins = all_plugins();
-        plugins.stages[NOISE] = false;
-        plugins.stages[DEESSER] = false;
-        plugins.stages[LIMITER] = false;
-        let c = conf(&Settings::default(), &plugins);
+        plugins.rnnoise = None;
+        plugins.lv2[DEESSER - 1] = false;
+        plugins.lv2[LIMITER - 1] = false;
+        let c = conf(&Settings::default(), &plugins, true);
         assert!(!c.contains("ladspa") && !c.contains("Deesser"));
         assert!(c.contains(r#"output = "mix:Out" input = "hp:in""#));
         assert!(c.contains(r#"output = "comp:out" input = "eq:in""#));
-        assert!(c.contains(r#"outputs = [ "eq:out" ]"#));
+        assert!(c.contains(r#"output = "eq:out" input = "out:In 1""#));
+        assert!(c.contains(r#"outputs = [ "out:Out" ]"#));
 
-        plugins.stages = [false; 7];
-        assert!(conf(&Settings::default(), &plugins).contains(r#"outputs = [ "mix:Out" ]"#));
+        plugins.lv2 = [false; 6];
+        let c = conf(&Settings::default(), &plugins, true);
+        assert!(c.contains(r#"output = "mix:Out" input = "out:In 1""#));
+    }
+
+    #[test]
+    fn the_noise_engine_decides_the_plugin_and_its_controls() {
+        let s = Settings {
+            deep_filter: true,
+            ..Default::default()
+        };
+        let c = conf(&s, &all_plugins(), true);
+        assert!(c.contains("deep_filter_mono") && !c.contains("noise_suppressor_mono"));
+        assert!(c.contains(r#"output = "df:Audio Out" input = "hp:in""#));
+        let shown = |s: &Settings| PARAMS.iter().filter(|p| s.uses(p)).count();
+        assert_eq!(shown(&s), PARAMS.len() - 3);
+        assert_eq!(shown(&Settings::default()), PARAMS.len() - 2);
+    }
+
+    #[test]
+    fn each_mic_keeps_its_own_setup() {
+        let mut s = Settings {
+            device: "desk".into(),
+            input_gain: 7.0,
+            channel: Channel::Second,
+            ..Default::default()
+        };
+        s.values.insert("gate.threshold".into(), -40.0);
+        let desk = s.clone();
+        s.switch_device("headset");
+        assert_eq!((s.input_gain, s.channel), (0.0, Channel::Mix));
+        assert_eq!(s.get("gate.threshold"), -40.0);
+        s.input_gain = 2.0;
+        s.values.insert("gate.threshold".into(), -60.0);
+
+        let json = serde_json::to_string(&s).unwrap();
+        let mut s = serde_json::from_str::<Settings>(&json).unwrap().checked();
+        s.switch_device("desk");
+        assert_eq!((s.input_gain, s.channel), (7.0, Channel::Second));
+        assert_eq!(s.preset(), desk.preset());
+        s.switch_device("headset");
+        assert_eq!((s.input_gain, s.get("gate.threshold")), (2.0, -60.0));
+    }
+
+    #[test]
+    fn channels_mix_to_the_level_of_one_mic() {
+        let gains = |channel| {
+            let p = Settings {
+                channel,
+                ..Default::default()
+            }
+            .ports();
+            (p["mix:Gain 1"], p["mix:Gain 2"])
+        };
+        assert_eq!(gains(Channel::Mix), (0.5, 0.5));
+        assert_eq!(gains(Channel::First), (1.0, 0.0));
+        assert_eq!(gains(Channel::Second), (0.0, 1.0));
+    }
+
+    #[test]
+    fn tone_sliders_reuse_a_shelf_before_taking_a_free_band() {
+        let mut s = Settings::default();
+        assert_eq!(s.tone_band(LOW_SHELF), Some(7));
+        s.eq[2].kind = LOW_SHELF;
+        assert_eq!(s.tone_band(LOW_SHELF), Some(2));
+        s.eq = [bell(1000.0, 1.0); 8];
+        assert_eq!(s.tone_band(LOW_SHELF), None);
     }
 
     #[test]
@@ -695,7 +891,7 @@ mod tests {
             input_gain: 12.0,
             ..Default::default()
         };
-        assert_eq!(s.ports()["mix:Gain 1"], 0.0);
+        assert_eq!(s.ports()["out:Gain 1"], 0.0);
     }
 
     #[test]
@@ -744,11 +940,17 @@ mod tests {
     #[test]
     fn out_of_range_values_are_corrected() {
         let s: Settings = serde_json::from_str(
-            r#"{"input_gain":900,"zoom":0,"values":{"comp.ratio":1e30,"hp.slope":7,"nope":1}}"#,
+            &r#"{"input_gain":900,"output_gain":30,"mics":{"m":{"input_gain":-99,"output_gain":0,
+                "channel":"Mix","sound":{"on":[true,true,true,true,true,true,true],
+                "values":{"comp.ratio":99},"eq":EQ}}},"zoom":0,"values":{"comp.ratio":1e30,"hp.slope":7,"nope":1}}"#
+                .replace("EQ", &serde_json::to_string(&PRESET_EQ).unwrap()),
         )
         .unwrap();
         let s = s.checked();
         assert_eq!((s.input_gain, s.zoom), (INPUT_GAIN, ZOOM.0));
+        assert_eq!(s.output_gain, OUTPUT_GAIN.1);
+        assert_eq!(s.mics["m"].input_gain, -INPUT_GAIN);
+        assert_eq!(s.mics["m"].sound.values["comp.ratio"], 20.0);
         assert_eq!(s.get("comp.ratio"), 20.0);
         assert_eq!(s.get("hp.slope"), 1.0);
         assert!(!s.values.contains_key("nope"));
@@ -792,7 +994,8 @@ mod tests {
         }
         assert_eq!(p["ds:bypass"], 1.0);
         assert_eq!(p["nr:Dry Mix"], 1.0);
-        close(p["mix:Gain 1"], 1.995, 1e-3);
+        assert_eq!(p["df:Attenuation Limit (dB)"], 0.0);
+        close(p["mix:Gain 1"] + p["mix:Gain 2"], 1.995, 1e-3);
     }
 
     #[test]
@@ -811,11 +1014,13 @@ mod tests {
             device: "alsa_input.a\"b".into(),
             ..Default::default()
         };
-        let c = conf(&s, &all_plugins());
+        let c = conf(&s, &all_plugins(), true);
         assert!(c.contains(r#"target.object = "alsa_input.a\"b""#));
         assert!(c.contains("node.dont-fallback = true"));
         assert!(c.contains("node.linger = true"));
         assert!(c.contains("node.passive = true"));
+        assert!(c.contains("node.autoconnect = true"));
+        assert!(conf(&s, &all_plugins(), false).contains("node.autoconnect = false"));
         assert!(!c.contains("stream.capture.sink"));
         assert!(c.contains(r#""VAD Threshold (%)" = 65"#));
     }
@@ -824,6 +1029,7 @@ mod tests {
     fn saved_settings_without_new_fields_still_load() {
         let s: Settings = serde_json::from_str(r#"{"device":"mic"}"#).unwrap();
         assert_eq!(s.device, "mic");
+        assert!(!s.simple && Settings::default().simple);
         assert_eq!(s.eq, PRESET_EQ);
         assert_eq!(s.get("comp.ratio"), 3.2);
     }

@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Cardioid
+Comment=Filtered virtual microphone for OBS, Discord and other apps
+Exec=cardioid
+Icon=cardioid
+Categories=AudioVideo;Audio;Mixer;
+Keywords=microphone;noise;voice;pipewire;
+StartupWMClass=cardioid
+Actions=mute;bypass;quit;
+
+[Desktop Action mute]
+Name=Mute or unmute
+Exec=cardioid --toggle-mute
+
+[Desktop Action bypass]
+Name=Bypass filters on or off
+Exec=cardioid --toggle-bypass
+
+[Desktop Action quit]
+Name=Quit
+Exec=cardioid --quit
