@@ -36,6 +36,7 @@ ln -s "$(g++ -print-file-name=libatomic.a)" "$work/static/"
 static="-static-libstdc++ -static-libgcc -L$work/static"
 cmake -S "$work/rnnoise" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_FOR_RELEASE=ON \
     -DBUILD_TESTS=OFF -DBUILD_VST_PLUGIN=OFF -DBUILD_VST3_PLUGIN=OFF -DBUILD_LV2_PLUGIN=OFF \
+    -DBUILD_AU_PLUGIN=OFF -DBUILD_AUV3_PLUGIN=OFF \
     -DCMAKE_SHARED_LINKER_FLAGS="$static" -DCMAKE_MODULE_LINKER_FLAGS="$static" >/dev/null
 cmake --build "$work/build" --target rnnoise_ladspa -j"$(nproc)" >/dev/null
 lib="$stage/lib/cardioid"
